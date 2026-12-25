@@ -32,13 +32,15 @@ print(json.dumps(out, ensure_ascii=False))' "$MIN" "$(live_disks | tr '\n' ' ')"
 
 unmount_target() {
   local m
-  for m in $(findmnt -Rnro TARGET "$T" 2>/dev/null | sort -r); do umount "$m" 2>/dev/null || umount -l "$m" || true; done
+  for m in $( (findmnt -Rnro TARGET "$T" 2>/dev/null || true) | sort -r); do umount "$m" 2>/dev/null || umount -l "$m" || true; done
 }
 
 copy() { rsync -aHAX --numeric-ids "$@" || [ $? = 24 ]; }      # 24: файл исчез во время копирования, это не ошибка
 
 step="Подготовка"
 failed() {
+  # Ошибку внутри вложенной оболочки обработает основная, иначе работа прервётся на полпути.
+  [ "$BASHPID" = "$$" ] || exit 1
   local line; line=$(tail -n 1 /run/audiohub-install.err 2>/dev/null | tr -d '\000-\037' | cut -c1-300)
   say error "$step" 0 "${line:-Неизвестная ошибка}"
   systemctl start audiohub-engine 2>/dev/null || true

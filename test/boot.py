@@ -165,9 +165,9 @@ v.shot("после настройки")
 print("audacity:", http_("POST", "/api/launch", {"app": "audacity"}, lk)); time.sleep(20); v.shot("audacity"); s.run("pkill audacity")
 
 print("== 4. Установка на диск NVMe", flush=True)
-if "есть" not in s.run("test -x /usr/local/sbin/audiohub-install && echo ес''ть"):
-    # образ старый, а установщик уже новый: подкладываем его, чтобы проверить до сборки
-    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rootfs")
+root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rootfs")
+ver = open(root + "/opt/audiohub/VERSION").read().strip(); old = f"[{ver}]" not in s.run("echo [$(cat /opt/audiohub/VERSION)]"); print("в репозитории", ver, "образ старый" if old else "образ тот же")
+if old:      # подкладываем новые файлы, чтобы проверить их, не дожидаясь сборки
     sh("tar", "czf", W + "/up.tgz", "-C", root, "usr/local/sbin", "opt/audiohub")
     web = subprocess.Popen([sys.executable, "-m", "http.server", "8199", "-d", W], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(3)
     print(s.run("curl -sf --retry 5 --retry-all-errors http://10.0.2.2:8199/up.tgz | tar xz -C / --no-same-owner; chmod 755 /usr/local/sbin/*; apt-get -qq update; DEBIAN_FRONTEND=noninteractive apt-get -qqy install dosfstools fdisk parted grub-common grub2-common grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed shim-signed efibootmgr 2>&1 | tail -4; systemctl restart audiohub-web; sleep 8", 240))
@@ -187,11 +187,11 @@ print("итог установки:", st)
 print(s.run("journalctl -b -u audiohub-installer -n 70 --no-pager | cut -c1-220; lsblk -f /dev/nvme0n1", 60))
 if st.get("status") != "ok":
     v.stop(); sys.exit("Установка не удалась")
-print(s.run("mount /dev/nvme0n1p3 /mnt && sed -i 's/consoleblank=0/consoleblank=0 systemd.debug_shell=ttyS0/' /mnt/boot/grub/grub.cfg && grep -m2 'linux.*root' /mnt/boot/grub/grub.cfg; cat /mnt/etc/fstab /mnt/etc/timezone; mount /dev/nvme0n1p2 /mnt/boot/efi; find /mnt/boot/efi -type f; du -shx /mnt; umount -R /mnt; sync", 60))
+print(s.run("mount /dev/nvme0n1p3 /mnt && sed -i 's/consoleblank=0/consoleblank=0 systemd.debug_shell=ttyS0/' /mnt/boot/grub/grub.cfg && grep -m2 'linux.*root' /mnt/boot/grub/grub.cfg; cat /mnt/etc/fstab /mnt/etc/timezone;" + ("curl -sf http://10.0.2.2:8199/up.tgz | tar xz -C /mnt --no-same-owner; chmod 755 /mnt/usr/local/sbin/*;" if old else "") + " mount /dev/nvme0n1p2 /mnt/boot/efi; find /mnt/boot/efi -type f; du -shx /mnt; umount -R /mnt; sync", 60))
 v.stop(); ok = True
 for name, fw in (("instuefi", ("-drive", f"if=pflash,format=raw,readonly=on,file={code}", "-drive", f"if=pflash,format=raw,file={W}/vars2.fd")), ("instbios", ())):
     print("== 5. Загрузка с диска:", name, flush=True); sh("cp", vars_, W + "/vars2.fd")
-    v = VM(name, *fw, "-drive", f"if=none,id=d,format=qcow2,file={W}/disk.qcow2", "-device", "nvme,drive=d,serial=AH1,bootindex=1"); s = Serial(v); t0 = time.time()
+    v = VM(name, *fw, "-drive", f"if=none,id=d,format=qcow2,file={W}/disk.qcow2", "-device", ("nvme,drive=d,serial=AH1" if fw else "virtio-blk-pci,drive=d") + ",bootindex=1"); s = Serial(v); t0 = time.time()
     time.sleep(12); v.shot("загрузчик")
     while time.time() - t0 < 240 and http_("GET", "/api/hello")[0] != 200:
         s.read(3)
@@ -204,6 +204,17 @@ for name, fw in (("instuefi", ("-drive", f"if=pflash,format=raw,readonly=on,file
     v.shot("экран после установки")
     if name == "instuefi":
         print("ядро обновится:", s.run("update-initramfs -u 2>&1 | tail -2; update-grub 2>&1 | tail -2; echo код $?", 120))
-        print("Roon:", s.run("sleep 200; journalctl -b -u audiohub-roon-setup -n 25 --no-pager | cut -c1-200; ls -d /opt/RoonServer; systemctl is-active roonserver; command -v wine", 260)); v.shot("через 5 минут")
+        t0 = time.time(); r = ""
+        while time.time() - t0 < 1200 and "готово" not in r:
+            time.sleep(20); r = s.run("test -e /var/lib/audiohub-roon-ready && echo гото''во")
+        print("Roon через", round(time.time() - t0), "с:", s.run("journalctl -b -u audiohub-roon-setup -n 12 --no-pager | cut -c1-200; systemctl is-active roonserver; wine --version; sleep 30; ss -ltnp | grep -i -E 'roon|raat' | cut -c1-150; journalctl -b -u roonserver -n 6 --no-pager | cut -c1-180", 90))
+        ok = ok and "готово" in r and "inactive" not in s.run("systemctl is-active roonserver")
+        lk = http_("GET", "/kiosk?k=" + next(x for x in s.run("cat /run/audiohub/kiosk.key; echo").split() if re.fullmatch(r"[\w-]{43}", x)))[2].split(";")[0]
+        print("приложение Roon:", http_("POST", "/api/launch", {"app": "roon"}, lk)[:2]); t0 = time.time()
+        while time.time() - t0 < 1080:
+            time.sleep(60); q = s.run("DISPLAY=:0 runuser -u kiosk -- wmctrl -lx; tail -n 2 /var/lib/kiosk/roon-install.log | cut -c1-200", 30)
+            if round((time.time() - t0) / 60) % 4 == 0: print(round(time.time() - t0), "с", q, flush=True); v.shot("приложение Roon")
+            if "roon.exe" in q.lower(): time.sleep(40); break
+        print(s.run("tail -n 25 /var/lib/kiosk/roon-install.log | cut -c1-200; DISPLAY=:0 runuser -u kiosk -- wmctrl -lx")); v.shot("приложение Roon, итог")
     v.stop()
 sys.exit(0 if ok else "Установленная система не прошла проверку")

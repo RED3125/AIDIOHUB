@@ -4,7 +4,7 @@
 Принимает одну строку JSON и выполняет только действия из таблицы ACTIONS.
 Все значения проверяются здесь, оболочка не используется нигде.
 """
-import json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, time, urllib.request
+import json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, time
 
 ETC = "/etc/audiohub"
 UNITS = {"spotify": ["raspotify"], "airplay": ["shairport-sync"], "samba": ["smbd"],
@@ -226,14 +226,12 @@ def roon(a):
     with tempfile.TemporaryDirectory(dir="/opt") as d:
         f = d + "/r.tar.bz2"
         for base in ("https://download.roonlabs.net/builds/", "https://download.roonlabs.com/builds/"):
-            try:
-                with urllib.request.urlopen(f"{base}{kind}_linux{arch}.tar.bz2", timeout=60) as r, open(f, "wb") as o:
-                    if not r.url.startswith("https://"):
-                        raise Fail("Небезопасное перенаправление")
-                    shutil.copyfileobj(r, o)
+            # Именно curl: сайт Roon отвечает 403 на запросы от Python.
+            r = subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--connect-timeout", "20", "-m", "1800",
+                                "-o", f, f"{base}{kind}_linux{arch}.tar.bz2"], capture_output=True, text=True)
+            if r.returncode == 0:
                 break
-            except OSError:
-                continue
+            print("Roon:", r.stderr.strip()[-200:], file=sys.stderr)
         else:
             raise Fail("Не удалось скачать Roon с сайта Roon Labs")
         with tarfile.open(f) as t:
@@ -247,7 +245,7 @@ def roon(a):
     write(f"/etc/systemd/system/{kind.lower()}.service",
           f"[Unit]\nDescription={kind}\nWants=network-online.target\nAfter=network-online.target sound.target\n[Service]\nUser=roon\n"
           f"SupplementaryGroups=audio\nEnvironment=ROON_DATAROOT=/var/roon\nEnvironment=ROON_ID_DIR=/var/roon\nStateDirectory=roon\n"
-          f"ExecStart=/opt/{kind}/start.sh\nRestart=on-abort\nLimitRTPRIO=95\nLimitMEMLOCK=infinity\nLimitNOFILE=8192\n"
+          f"ExecStart=/opt/{kind}/start.sh\nRestart=always\nRestartSec=5\nLimitRTPRIO=95\nLimitMEMLOCK=infinity\nLimitNOFILE=8192\n"
           f"[Install]\nWantedBy=multi-user.target\n")
     sh("install", "-d", "-o", "roon", "-g", "roon", "/var/roon")
     sh("systemctl", "daemon-reload")
