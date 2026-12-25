@@ -169,8 +169,8 @@ if "есть" not in s.run("test -x /usr/local/sbin/audiohub-install && echo е�
     # образ старый, а установщик уже новый: подкладываем его, чтобы проверить до сборки
     root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rootfs")
     sh("tar", "czf", W + "/up.tgz", "-C", root, "usr/local/sbin", "opt/audiohub")
-    web = subprocess.Popen([sys.executable, "-m", "http.server", "8199", "-d", W], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(s.run("curl -s http://10.0.2.2:8199/up.tgz | tar xz -C / --no-same-owner; chmod 755 /usr/local/sbin/*; apt-get -qq update; DEBIAN_FRONTEND=noninteractive apt-get -qqy install dosfstools fdisk parted grub-common grub2-common grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed shim-signed efibootmgr 2>&1 | tail -4; systemctl restart audiohub-web; sleep 8", 240))
+    web = subprocess.Popen([sys.executable, "-m", "http.server", "8199", "-d", W], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(3)
+    print(s.run("curl -sf --retry 5 --retry-all-errors http://10.0.2.2:8199/up.tgz | tar xz -C / --no-same-owner; chmod 755 /usr/local/sbin/*; apt-get -qq update; DEBIAN_FRONTEND=noninteractive apt-get -qqy install dosfstools fdisk parted grub-common grub2-common grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed shim-signed efibootmgr 2>&1 | tail -4; systemctl restart audiohub-web; sleep 8", 240))
     lk = http_("GET", "/kiosk?k=" + next(x for x in s.run("cat /run/audiohub/kiosk.key; echo").split() if re.fullmatch(r"[\w-]{43}", x)))[2].split(";")[0]
 print("старое на диске:", s.run("printf 'label: gpt\\nsize=300MiB\\nsize=2GiB\\n' | sfdisk -q /dev/nvme0n1; udevadm settle; mkfs.ext4 -qF -L OLD /dev/nvme0n1p2; lsblk -f /dev/nvme0n1"))
 sysc = lambda a, **k: http_("POST", "/api/sys", {"action": a, **k}, lk)
@@ -180,6 +180,7 @@ while time.time() - t0 < 1500:
     time.sleep(5)
     try: st = json.loads(sysc("install_state")[1])
     except ValueError: continue
+    if st.get("ok") is False: break
     if st.get("step") != prev: prev = st.get("step"); print(round(time.time() - t0), "с", st, flush=True)
     if st.get("status") in ("ok", "error"): break
 print("итог установки:", st)
