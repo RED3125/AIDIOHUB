@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths-ignore: ['README.md']
+    paths-ignore: ['README.md', 'test/**', '.github/**']
 concurrency:
   group: iso
   cancel-in-progress: true

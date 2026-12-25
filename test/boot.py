@@ -110,7 +110,7 @@ print(sh("find", W + "/m", "-maxdepth", "2").stdout)
 print(sh("sh", "-c", f"cat {W}/m/boot/grub/grub.cfg {W}/m/boot/grub/config.cfg {W}/m/isolinux/*.cfg 2>/dev/null | head -120").stdout)
 k = sorted(x for x in os.listdir(W + "/m/live") if x.startswith("vmlinuz"))[0]; i = k.replace("vmlinuz", "initrd.img")
 if not os.path.exists(f"{W}/m/live/{i}"): i = sorted(x for x in os.listdir(W + "/m/live") if x.startswith("initrd"))[0]
-cfg = sh("sh", "-c", f"grep -rhoE 'boot=live.*' {W}/m/boot/grub {W}/m/isolinux | head -1").stdout.strip()
+cfg = sh("sh", "-c", f"grep -rhoE 'boot=live.*' {W}/m/boot/grub {W}/m/isolinux | head -1").stdout.strip().split(" findiso=")[0]
 print("параметры:", cfg)
 v = VM("diag", "-kernel", f"{W}/m/live/{k}", "-initrd", f"{W}/m/live/{i}", "-append", cfg + " systemd.debug_shell=ttyS0",
        "-drive", f"if=none,id=u,format=raw,readonly=on,file={ISO}", "-device", "usb-storage,drive=u")
