@@ -1,0 +1,8 @@
+{
+ "TranslateEnabled": false,
+ "PasswordManagerEnabled": false,
+ "BrowserSignin": 0,
+ "SyncDisabled": true,
+ "MetricsReportingEnabled": false,
+ "DefaultNotificationsSetting": 2
+}

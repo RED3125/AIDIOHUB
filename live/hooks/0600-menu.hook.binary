@@ -1,0 +1,10 @@
+#!/bin/sh
+# Меню загрузки: название AudioHub и автоматический старт через 5 секунд.
+set -e
+[ -d boot/grub ] || cd binary
+find . -name splash.png -exec cp /t/live/splash.png {} \;
+find boot isolinux -name '*.cfg' -exec sed -i 's/Live system (amd64 fail-safe mode)/AudioHub (безопасный режим)/;s/\^Live system (amd64)/^AudioHub/;s/Live system (amd64)/AudioHub/' {} \;
+# Меню BIOS не умеет кириллицу
+sed -i 's/AudioHub (безопасный режим)/AudioHub (safe mode)/' isolinux/*.cfg
+sed -i '1i set timeout=5' boot/grub/grub.cfg
+sed -i 's/^timeout .*/timeout 50/' isolinux/isolinux.cfg

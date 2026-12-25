@@ -209,8 +209,14 @@ def apply_audio():
 
 
 # ---------- железо ----------
+def usb_names():
+    """Настоящие названия USB-устройств: в описании выхода у них у всех просто «USB Audio»."""
+    return {int(n): name.strip() for n, name in
+            re.findall(r"^\s*(\d+) \[[^\]]*\]: USB-Audio - (.+)$", first("/proc/asound/cards"), re.M)}
+
+
 def cards():
-    out = []
+    out, names = [], usb_names()
     for d in sorted(glob.glob("/proc/asound/card[0-9]*")):
         try:
             n = int(d.rsplit("card", 1)[1])
@@ -221,7 +227,7 @@ def cards():
                     info = dict(l.split(": ", 1) for l in open(pcm + "/info").read().splitlines() if ": " in l)
                     usb = os.path.exists(d + "/usbid")
                     out.append({"id": f"{cid},{dev}", "card": n, "input": kind == "c", "usb": usb,
-                                "name": info.get("name") or info.get("id") or cid,
+                                "name": names.get(n) or info.get("name") or info.get("id") or cid,
                                 "card_name": info.get("id", cid)})
         except (OSError, ValueError, TypeError):
             continue

@@ -112,8 +112,10 @@ k = sorted(x for x in os.listdir(W + "/m/live") if x.startswith("vmlinuz"))[0]; 
 if not os.path.exists(f"{W}/m/live/{i}"): i = sorted(x for x in os.listdir(W + "/m/live") if x.startswith("initrd"))[0]
 cfg = sh("sh", "-c", f"grep -rhoE 'boot=live.*' {W}/m/boot/grub {W}/m/isolinux | head -1").stdout.strip().split(" findiso=")[0]
 print("параметры:", cfg)
+sh("qemu-img", "create", "-f", "qcow2", W + "/disk.qcow2", "40G")
 v = VM("diag", "-kernel", f"{W}/m/live/{k}", "-initrd", f"{W}/m/live/{i}", "-append", cfg + " systemd.debug_shell=ttyS0",
-       "-drive", f"if=none,id=u,format=raw,readonly=on,file={ISO}", "-device", "usb-storage,drive=u")
+       "-drive", f"if=none,id=u,format=raw,readonly=on,file={ISO}", "-device", "usb-storage,drive=u",
+       "-drive", f"if=virtio,format=qcow2,file={W}/disk.qcow2")
 s = Serial(v); t0 = time.time()
 while time.time() - t0 < 240 and http_("GET", "/api/hello")[0] != 200:
     s.read(3)
@@ -131,10 +133,7 @@ st, body, ck = http_("POST", "/api/setup", {"code": pin[0] if pin else "", "pass
 print("настройка:", st, body); ck = ck.split(";")[0]
 time.sleep(60)
 print("состояние:", re.sub(r'"ma_password": "[^"]*"', '"ma_password": "*"', http_("GET", "/api/state", cookie=ck)[1]))
-s.run("""python3 - <<'X'
-import wave,struct,math
-w=wave.open('/srv/music/Test - Tone.wav','wb');w.setparams((2,2,44100,0,'NONE',''));w.writeframes(b''.join(struct.pack('<hh',*[int(3000*math.sin(i/16))]*2) for i in range(44100*20)));w.close()
-X""", 30)
+print("файл:", s.run("ffmpeg -v error -f lavfi -i sine=f=440:r=48000:d=60 -ac 2 -metadata title=Tone -metadata artist=Test -metadata album=Test /srv/music/tone.flac; chmod 644 /srv/music/tone.flac; ls -l /srv/music", 30))
 ma = lambda c, **a: http_("POST", "/api/ma", {"command": c, "args": a}, ck)[1]
 ma("music/sync"); time.sleep(25)
 tr = ma("music/tracks/library_items", limit=3); print("библиотека:", tr[:300])
@@ -148,5 +147,11 @@ for c in ("cat /etc/audiohub/audio.env", "systemctl is-active audiohub-output ra
           "journalctl -b -u 'audiohub-ctl@*' -n 20 --no-pager", "command -v whipper audacity calamares tailscale rsync xmessage wmctrl; python3 /usr/bin/whipper --version; runuser -u audiohub -- whipper drive list",
           "ls /opt /opt/roon-on-wine; nft list ruleset | head -30; systemctl --failed --no-legend --plain"):
     print(f"--- {c}\n{s.run(c)}", flush=True)
+key = s.run("cat /run/audiohub/kiosk.key; echo").split()
+key = next((x for x in key if re.fullmatch(r"[\w-]{43}", x)), "")
+lk = http_("GET", "/kiosk?k=" + key)[2].split(";")[0]
 v.shot("после настройки")
+print("audacity:", http_("POST", "/api/launch", {"app": "audacity"}, lk)); time.sleep(20); v.shot("audacity"); s.run("pkill audacity")
+print("установщик:", http_("POST", "/api/launch", {"app": "installer"}, lk)); time.sleep(25); v.shot("установщик")
+print(s.run("journalctl -b -u audiohub-installer -n 40 --no-pager; lsblk"))
 v.stop()
