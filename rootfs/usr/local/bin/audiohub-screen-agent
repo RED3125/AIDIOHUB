@@ -12,6 +12,9 @@ running = {}
 
 def handle(line):
     cmd, _, arg = line.partition(" ")
+    if cmd == "picture" and arg in ("fix", "30", "60"):
+        subprocess.Popen(["audiohub-screen-guard", arg], stdin=subprocess.DEVNULL)
+        return
     if cmd == "open" and arg in APPS:
         if arg in running and running[arg].poll() is None:      # уже открыто: выводим вперёд, а не запускаем заново
             subprocess.run(["wmctrl", "-x", "-R", {"roon": "roon.exe"}.get(arg, arg)], stderr=subprocess.DEVNULL)

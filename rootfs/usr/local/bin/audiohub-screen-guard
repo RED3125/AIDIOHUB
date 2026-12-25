@@ -1,19 +1,119 @@
-#!/bin/sh
-# Возвращает картинку, если монитор на миг пропал: сам X-сервер после этого выход обратно не включает.
-sleep 10
-bad=0
-while sleep 3; do
-  lost=0; any=0
-  for c in /sys/class/drm/card*-*; do
-    [ "$(cat "$c/status" 2>/dev/null)" = connected ] || continue
-    any=1
-    [ "$(cat "$c/enabled" 2>/dev/null)" = enabled ] && [ "$(cat "$c/dpms" 2>/dev/null)" = On ] || lost=1
-  done
-  if [ "$any" = 1 ] && [ "$lost" = 1 ]; then bad=$((bad + 1)); else bad=0; fi
-  # Не чаще раза в 30 секунд: второй монитор может быть выключен по своей причине.
-  if [ "$bad" = 1 ] || [ "$bad" = 11 ]; then
-    [ "$bad" = 11 ] && bad=1
-    echo "Монитор подключён, но картинки нет: включаю выход"
-    xrandr --auto
-  fi
-done
+#!/usr/bin/python3 -I
+"""Возвращает картинку, когда монитор или телевизор её потерял.
+
+Без аргументов следит сам. Разово: fix (включить выход заново), 30 (держать 30 Гц), 60 (как обычно).
+Телевизор в 4K 60 Гц после смены входа ждёт новой настройки канала, а Linux сам её не повторяет: на экране «нет сигнала».
+На 30 Гц такая настройка не нужна.
+"""
+import glob, os, re, select, subprocess, sys, time
+
+KEEP30 = os.path.join(os.environ.get("HOME", "/tmp"), ".screen30")
+
+
+def parse(text):
+    """Подключённые выходы: имя, текущий режим (или None) и список режимов (размер, частота), первым лучший."""
+    outs, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"(\S+) (connected|disconnected)", line)
+        if m:
+            cur = {"name": m[1], "now": None, "modes": []} if m[2] == "connected" else None
+            if cur:
+                outs.append(cur)
+            continue
+        m = re.match(r"\s+(\d+x\d+)\s+(.*)", line)
+        if not (m and cur):
+            continue
+        for rate, mark in re.findall(r"(\d+\.\d+)([* +]*)", m[2]):
+            cur["modes"].append((m[1], float(rate)))
+            if "+" in mark:
+                cur["best"] = (m[1], float(rate))
+            if "*" in mark:
+                cur["now"] = (m[1], float(rate))
+    return outs
+
+
+def pick(out, keep30):
+    """Режим, который нужно включить."""
+    want = out.get("best") or out["now"] or (out["modes"][0] if out["modes"] else None)
+    if want and keep30 and int(want[0].split("x")[0]) >= 3840:
+        slow = [m for m in out["modes"] if m[0] == want[0] and m[1] <= 30.5]
+        if slow:
+            return max(slow, key=lambda m: m[1])
+    return want
+
+
+def xrandr(*args):
+    return subprocess.run(["xrandr", *args], capture_output=True, text=True, timeout=20).stdout
+
+
+def fix(why):
+    outs = [(o, pick(o, os.path.exists(KEEP30))) for o in parse(xrandr())]
+    outs = [(o, m) for o, m in outs if m]
+    if not outs:
+        return
+    print("Включаю экран заново:", why, [(o["name"], *m) for o, m in outs], flush=True)
+    fb = max((m[0] for _, m in outs), key=lambda s: int(s.split("x")[0]))      # размер стола не меняется, окна не прыгают
+    for o, _ in outs:
+        xrandr("--fb", fb, "--output", o["name"], "--off")
+    time.sleep(1)
+    for o, (size, rate) in outs:
+        xrandr("--output", o["name"], "--mode", size, "--rate", str(rate), "--pos", "0x0")
+
+
+def lost():
+    """Монитор подключён, но выход на него выключен."""
+    def read(p):
+        try:
+            with open(p) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    con = [c for c in glob.glob("/sys/class/drm/card*-*") if read(c + "/status") == "connected"]
+    return bool(con) and not any(read(c + "/enabled") == "enabled" and read(c + "/dpms") == "On" for c in con)
+
+
+def is_4k60():
+    return any(o["now"] and int(o["now"][0].split("x")[0]) >= 3840 and o["now"][1] > 30.5 for o in parse(xrandr()))
+
+
+def watch():
+    if os.path.exists(KEEP30):
+        fix("выбран режим 30 Гц")
+    mon = subprocess.Popen(["udevadm", "monitor", "--udev", "--subsystem-match=drm", "--subsystem-match=sound"],
+                           stdout=subprocess.PIPE)
+    os.set_blocking(mon.stdout.fileno(), False)
+    why, due, last, recent = "", 0, time.monotonic(), []
+    while True:
+        if select.select([mon.stdout], [], [], 2)[0]:
+            data = mon.stdout.read()
+            if data == b"":
+                raise SystemExit("udevadm остановился")
+            text = (data or b"").decode(errors="replace")
+            now = time.monotonic()
+            if now - last > 8:      # собственное переключение событием не считаем
+                if re.search(r"change .*\(drm\)", text):
+                    why, due = "телевизор переподключился", now + 2
+                elif re.search(r"add .*/usb.*/card\d+ \(sound\)", text) and is_4k60():
+                    why, due = "подключён USB-ЦАП", now + 4
+        now = time.monotonic()
+        if not due and now - last > 8 and lost():
+            why, due = "выход выключен", now
+        recent = [t for t in recent if now - t < 120]
+        if due and now >= due:
+            due = 0
+            if len(recent) < 4:      # не мигаем бесконечно, если телевизор сам всё время переподключается
+                recent.append(now)
+                fix(why)
+                last = time.monotonic()
+
+
+if __name__ == "__main__":
+    what = sys.argv[1] if len(sys.argv) > 1 else ""
+    if what == "30":
+        open(KEEP30, "w").close()
+    elif what == "60" and os.path.exists(KEEP30):
+        os.remove(KEEP30)
+    if what:
+        fix("по кнопке")
+    else:
+        watch()

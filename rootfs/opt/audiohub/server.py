@@ -679,6 +679,11 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/job/stop":
             JOB.stop()
             return self.out(200, {"ok": True})
+        if p == "/api/picture":
+            if b.get("mode") not in ("fix", "30", "60"):
+                raise ValueError("mode")
+            screen("picture " + b["mode"])
+            return self.out(200, {"ok": True})
         if p == "/api/launch":
             if b["app"] == "installer":
                 if not s["local"]:       # установка стирает диск, поэтому запускаем её только с самого экрана

@@ -130,7 +130,7 @@ for c in ("systemctl --failed --no-legend --plain", "systemctl is-active audiohu
 v.shot("перед настройкой")
 print("ЦАП на ходу:", v.cmd("device_add", driver="usb-audio", id="ua2", audiodev="a")); time.sleep(15); v.shot("подключили второй USB-ЦАП")
 print(s.run("cat /proc/asound/cards; for c in /sys/class/drm/card*-*; do echo $c $(cat $c/status $c/enabled $c/dpms); done; DISPLAY=:0 runuser -u kiosk -- xset q | tail -6; journalctl -b -u audiohub-kiosk -n 15 --no-pager; journalctl -b -k -n 12 --no-pager"))
-print(s.run("DISPLAY=:0 runuser -u kiosk -- sh -c 'o=$(xrandr | sed -n \"s/ connected.*//p\" | head -1); xrandr --output $o --off'; sleep 1; cat /sys/class/drm/card*-*/enabled; sleep 9; cat /sys/class/drm/card*-*/enabled; systemctl suspend; echo сон: $?")); v.shot("после пропажи картинки и попытки сна")
+print(s.run("DISPLAY=:0 runuser -u kiosk -- sh -c 'o=$(xrandr | sed -n \"s/ connected.*//p\" | head -1); xrandr --output $o --off'; sleep 1; cat /sys/class/drm/card*-*/enabled; sleep 14; cat /sys/class/drm/card*-*/enabled; systemctl suspend; echo сон: $?; echo picture fix > /run/audiohub/screen.fifo; sleep 6; cat /sys/class/drm/card*-*/enabled; DISPLAY=:0 runuser -u kiosk -- xrandr | head -3; journalctl -b -u audiohub-kiosk --no-pager | grep -i заново")); v.shot("после пропажи картинки и попытки сна")
 pin = re.search(r"\b\d{6}\b", s.run("cat /run/audiohub/setup-code; echo"))
 st, body, ck = http_("POST", "/api/setup", {"code": pin[0] if pin else "", "password": "test-password-1", "volume_mode": "player", "name": "AudioHub"})
 print("настройка:", st, body); ck = ck.split(";")[0]
