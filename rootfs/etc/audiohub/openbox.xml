@@ -2,7 +2,7 @@
 <openbox_config xmlns="http://openbox.org/3.4/rc">
   <theme><name>Clearlooks</name><titleLayout>LC</titleLayout></theme>
   <desktops><number>1</number></desktops>
-  <keyboard><keybind key="A-F4"><action name="Close"/></keybind><keybind key="A-Tab"><action name="NextWindow"/></keybind></keyboard>
+  <keyboard><keybind key="A-F4"><action name="Close"/></keybind><keybind key="C-F12"><action name="Execute"><command>audiohub-screen-guard fix</command></action></keybind><keybind key="A-Tab"><action name="NextWindow"/></keybind></keyboard>
   <mouse>
     <context name="Titlebar"><mousebind button="Left" action="Drag"><action name="Move"/></mousebind></context>
     <context name="Close"><mousebind button="Left" action="Click"><action name="Close"/></mousebind></context>

@@ -82,7 +82,7 @@ def watch():
     mon = subprocess.Popen(["udevadm", "monitor", "--udev", "--subsystem-match=drm", "--subsystem-match=sound"],
                            stdout=subprocess.PIPE)
     os.set_blocking(mon.stdout.fileno(), False)
-    why, due, last, recent = "", 0, time.monotonic(), []
+    why, due, again, last, recent = "", 0, 0, time.monotonic(), []
     while True:
         if select.select([mon.stdout], [], [], 2)[0]:
             data = mon.stdout.read()
@@ -90,18 +90,20 @@ def watch():
                 raise SystemExit("udevadm остановился")
             text = (data or b"").decode(errors="replace")
             now = time.monotonic()
-            if now - last > 8:      # собственное переключение событием не считаем
-                if re.search(r"change .*\(drm\)", text):
-                    why, due = "телевизор переподключился", now + 2
-                elif re.search(r"add .*/usb.*/card\d+ \(sound\)", text) and is_4k60():
-                    why, due = "подключён USB-ЦАП", now + 4
+            # Колонки ушли на USB или вернулись на HDMI ARC. Телевизор может отвечать медленно, поэтому пробуем дважды.
+            if re.search(r"(add|remove) .*/usb.*/card\d+ \(sound\)", text) and is_4k60():
+                why, due, again = "переключили USB-ЦАП", now + 4, now + 16
+            elif now - last > 8 and re.search(r"change .*\(drm\)", text):      # своё переключение событием не считаем
+                why, due = "телевизор переподключился", now + 2
         now = time.monotonic()
         if not due and now - last > 8 and lost():
             why, due = "выход выключен", now
+        if again and not due and now >= again:
+            why, due, again = "повтор после переключения ЦАП", now, 0
         recent = [t for t in recent if now - t < 120]
         if due and now >= due:
             due = 0
-            if len(recent) < 4:      # не мигаем бесконечно, если телевизор сам всё время переподключается
+            if len(recent) < 6:      # не мигаем бесконечно, если телевизор сам всё время переподключается
                 recent.append(now)
                 fix(why)
                 last = time.monotonic()
