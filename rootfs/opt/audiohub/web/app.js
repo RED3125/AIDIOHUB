@@ -20,7 +20,7 @@ const run=async(f,ok)=>{try{const r=await f();if(ok)toast(ok);return r}catch(e){
 const imgOf=o=>{if(!o)return null;const i=o.image?.proxy_id?o.image:(o.metadata?.images||[]).find(x=>x.type==="thumb")||(o.metadata?.images||[])[0];return i?.proxy_id||(o.album?imgOf(o.album):null)};
 const art=(o,s=512,cls="")=>{const i=imgOf(o);return i?`<img class="art ${cls}" loading="lazy" alt="" src="/img/${esc(i)}?s=${s}">`:`<div class="art ${cls}" aria-hidden="true">${esc((o?.name||"♪").trim()[0]||"♪")}</div>`};
 document.addEventListener("error",e=>{if(e.target.matches?.("img.art")){const d=document.createElement("div");d.className=e.target.className;d.textContent="♪";e.target.replaceWith(d)}},true);
-const by=o=>(o?.artists||[]).map(a=>a.name).join(", ");
+const by=o=>{const t=((o?.artists||[]).map(a=>a.name).join(", "));return typeof t==="string"?t.replace("[unknown]",""):t};
 const items={};let uid=0;const ref=o=>{const k="i"+(++uid);items[k]=o;return k};
 const sub=o=>o.media_type==="artist"?"Исполнитель":by(o)||(o.media_type==="playlist"?"Плейлист":o.media_type==="radio"?"Радио":o.subtitle||"");
 const tile=o=>`<button class="tile" data-open="${ref(o)}">${art(o,512,o.media_type==="artist"?"round":"")}<b>${esc(o.name)}</b><span>${esc(sub(o))}</span></button>`;
@@ -58,7 +58,7 @@ let FS="",FILES=[];const VIEWS={
     const crumbs=[["Все папки",root],...parts.map((n,i)=>[n==="USB"&&!i?"Диски":n,root+parts.slice(0,i+1).join("/")])];
     return h1(esc(parts.length?crumbs.at(-1)[0]:"Папки"))+`<div class="acts" style="margin:0 0 18px">${crumbs.slice(0,-1).map(([n,u])=>`<button class="btn" data-go="files" data-arg="${esc(u)}">${esc(n)}</button>`).join("")}${parts.length&&(tr.length||dirs.length)&&!(parts.length===1&&parts[0]==="USB")?`<button class="btn p" data-folder="${esc(FS+"://folder/"+rel)}">${ic("play")}Играть всю папку</button>`:""}</div>`
       +dirs.map(d=>`<button class="tr" data-go="files" data-arg="${esc(d.path)}"><span class="n">${ic("files")}</span><span><b>${esc(!parts.length&&d.name==="USB"?"Диски":d.name)}</b><span class="s">Папка</span></span><time>›</time></button>`).join("")
-      +tr.map((x,i)=>`<button class="tr" data-uri="${esc(x.uri)}" data-file="${i}">${art(x,160)}<span><b>${esc(file(x))}</b><span class="s">${esc(x.artists?.length?by(x)+" · "+x.name:x.name)}</span></span><time>${x.duration?fmt(x.duration):""}</time></button>`).join("")
+      +tr.map((x,i)=>`<button class="tr" data-uri="${esc(x.uri)}" data-file="${i}">${art(x,160)}<span><b>${esc(/::track/.test(file(x))?x.name:file(x))}</b><span class="s">${esc([by(x),/::track/.test(file(x))?"":x.name].filter(Boolean).join(" · "))}</span></span><time>${x.duration?fmt(x.duration):""}</time></button>`).join("")
       +(l.length?"":empty("Здесь нет музыки","Подключите USB-диск, скопируйте файлы по сети или добавьте диск этого компьютера.",`<button class="btn p" data-go="device">Открыть «Устройство»</button>`))},
   search(){return h1("Поиск")+`<input id="sq" type="search" placeholder="Песни, альбомы, исполнители, станции" aria-label="Поиск" autocomplete="off"><div id="sr" style="margin-top:24px"></div>`},
   async open(k){
