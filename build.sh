@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 MUSIC_IMAGE=${MUSIC_IMAGE:-ghcr.io/music-assistant/server:latest}
 VINYLFLOW_REF=${VINYLFLOW_REF:-main}
+YTM_REF=${YTM_REF:-26475e9d3665b972c4aeb83b4dbaafcf64b88438}
 ROON_ON_WINE=6b1b502e912be2d843af1cea1890c23859b33b14
 work=$PWD/work
 docker run --rm -v "$PWD:/t" debian:trixie rm -rf /t/work
@@ -19,6 +20,7 @@ echo "== 1/3 Музыкальный движок"
 docker pull -q "$MUSIC_IMAGE"; export_image "$MUSIC_IMAGE" music
 echo "== 2/3 VinylFlow"
 docker build -q -t audiohub-vinylflow "https://github.com/olimic1000/vinylflow.git#$VINYLFLOW_REF"; export_image audiohub-vinylflow vinylflow
+docker build -q -t audiohub-ytm --target server_node "https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git#$YTM_REF:server"; export_image audiohub-ytm ytm
 echo "== 3/3 Образ Debian (20-60 минут)"
 docker run --rm --privileged -e ROON_ON_WINE="$ROON_ON_WINE" -v "$PWD:/t" debian:trixie bash -euc '
   apt-get -q update; apt-get -qy install --no-install-recommends live-build ca-certificates curl git

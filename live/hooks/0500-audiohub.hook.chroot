@@ -17,7 +17,7 @@ chmod 644 /usr/share/keyrings/*
 
 install -d -m 775 -o audiohub -g audiohub /srv/music /srv/vinyl /srv/vinyl/incoming
 install -d -m 755 /srv/music/USB
-for e in music vinylflow; do
+for e in music vinylflow ytm; do
   install -d "/opt/engines/$e"
   tar -x --numeric-owner -f "/opt/engines/$e.tar" -C "/opt/engines/$e"
   rm "/opt/engines/$e.tar"; touch "/opt/engines/$e/.dockerenv"
@@ -35,7 +35,7 @@ sed -i '/^ *- displaymanager *$/d' /etc/calamares/settings.conf
 rm -f /etc/network/interfaces.d/* ; : > /etc/machine-id
 systemctl disable raspotify shairport-sync smbd nmbd squeezelite tailscaled samba-ad-dc winbind 2>/dev/null || true
 systemctl mask squeezelite nmbd samba-ad-dc
-systemctl enable bluetooth audiohub-ctl.socket audiohub-web audiohub-engine audiohub-vinylflow audiohub-output audiohub-kiosk audiohub-screen audiohub-novnc audiohub-roon-setup nftables avahi-daemon NetworkManager
+systemctl enable bluetooth audiohub-ctl.socket audiohub-web audiohub-engine audiohub-vinylflow audiohub-ytm audiohub-output audiohub-kiosk audiohub-screen audiohub-novnc audiohub-roon-setup nftables avahi-daemon NetworkManager
 systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 systemctl set-default graphical.target
 apt-get clean

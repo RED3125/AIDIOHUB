@@ -1,0 +1,23 @@
+[Unit]
+Description=AudioHub: ключи воспроизведения для YouTube Music
+After=network.target
+
+[Service]
+User=audiohub
+Group=audiohub
+RootDirectory=/opt/engines/ytm
+MountAPIVFS=yes
+WorkingDirectory=/app
+BindReadOnlyPaths=/etc/resolv.conf /etc/hosts
+Environment=HOME=/tmp NODE_ENV=production
+ExecStart=/usr/local/bin/node build/main.js --host 127.0.0.1
+Restart=always
+RestartSec=5
+MemoryMax=600M
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
