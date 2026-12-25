@@ -4,6 +4,29 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get -q update
 apt-get -qy -o Dpkg::Options::=--force-confold upgrade
+
+# Сам AudioHub: интерфейс, службы и недостающие пакеты. Берём из репозитория проекта.
+repo=${AUDIOHUB_REPO:-RED3125/AIDIOHUB}
+src=$(mktemp -d)
+if curl -fsSL --proto '=https' --retry 3 -m 300 "https://codeload.github.com/$repo/tar.gz/refs/heads/main" | tar -xz -C "$src" --strip-components=1 && [ -s "$src/rootfs/opt/audiohub/VERSION" ]; then
+  new=$(cat "$src/rootfs/opt/audiohub/VERSION") cur=$(cat /opt/audiohub/VERSION)
+  if [ "$new" != "$cur" ] || [ -n "${AUDIOHUB_FORCE:-}" ]; then
+    echo "AudioHub: $cur -> $new"
+    mapfile -t want < <(grep -vE '^(#|$|live-|linux-image)' "$src/live/packages.list")
+    apt-get -qy install "${want[@]}"
+    python3 -m py_compile "$src/rootfs/opt/audiohub/server.py" "$src/rootfs/usr/local/sbin/audiohub-ctl"
+    find "$src" -name __pycache__ -prune -exec rm -rf {} +
+    rsync -rlt --chmod=D755,F644 "$src/rootfs/" /
+    chmod 755 /usr/local/bin/audiohub-* /usr/local/sbin/audiohub-*
+    systemctl daemon-reload
+    if [ -x /usr/local/sbin/audiohub-post-update ]; then /usr/local/sbin/audiohub-post-update; fi
+    systemctl restart audiohub-web; systemctl try-restart audiohub-kiosk
+  fi
+else
+  echo "Обновление AudioHub недоступно, обновляю остальное" >&2
+fi
+rm -rf "$src"
+
 image=ghcr.io/music-assistant/server:latest
 dir=/opt/engines
 rm -rf "$dir/music.new"; mkdir -p "$dir/music.new"

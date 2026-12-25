@@ -7,6 +7,8 @@ exe=$(find "$HOME/my_roon_instance/drive_c/users" -path '*/Roon/Application/Roon
 if [ ! -x "$start" ] || [ -z "$exe" ]; then
   mkdir -p .local/share/applications .local/share/icons/hicolor/{16x16,32x32,48x48,256x256}/apps
   rm -rf roon-on-wine; cp -r /opt/roon-on-wine roon-on-wine
+  # В Wine из Debian 13 нет заглушки wminet_utils, из-за которой Roon падал. Заменять нечего, поэтому это не ошибка.
+  sed -i '/if \[ -z "$wine_lib" \]; then/,/^    fi/s/return 1/return 0/' roon-on-wine/install.sh
   # Окно «подождите», пока ставятся компоненты; установщик Roon появится поверх него.
   page() { chromium --class=audiohub-note --app="data:text/html;charset=utf-8;base64,$(base64 -w0 "$1")" --window-size=680,300 --no-first-run --password-store=basic \
     --force-device-scale-factor="$(audiohub-scale)" --user-data-dir="$HOME/.note" >/dev/null 2>&1 & note=$!; }

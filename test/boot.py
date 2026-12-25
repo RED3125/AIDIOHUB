@@ -217,5 +217,10 @@ for name, fw in (("instuefi", ("-drive", f"if=pflash,format=raw,readonly=on,file
             if "Roon Setup" in q: v.shot("установщик Roon"); v.key("ret"); time.sleep(45); q = s.run("DISPLAY=:0 runuser -u kiosk -- wmctrl -lx", 30); print("после Install:", q); v.shot("после Install"); v.key("ret")
             if re.search(r"\broon\.exe", q, re.I): time.sleep(75); v.shot("окно Roon"); break
         print(s.run("tail -n 25 /var/lib/kiosk/roon-install.log | cut -c1-200; DISPLAY=:0 runuser -u kiosk -- wmctrl -lx")); v.shot("приложение Roon, итог")
+        print("настроено:", s.run("ls -l /var/lib/kiosk/start_my_roon_instance.sh; pkill -u kiosk -f '[Rr]oon.exe'; sleep 12; pgrep -u kiosk -fl '[Rr]oon.exe' | head -3", 40))
+        http_("POST", "/api/launch", {"app": "roon"}, lk); time.sleep(75); q = s.run("DISPLAY=:0 runuser -u kiosk -- wmctrl -lx", 30); v.shot("Roon, второй запуск")
+        again = bool(re.search(r"\broon\.exe", q, re.I)) and "Roon Setup" not in q; print("второй запуск:", again, q[-400:]); ok = ok and again
+        t0 = time.time(); print("обновление:", s.run("AUDIOHUB_FORCE=1 /usr/local/sbin/audiohub-update 2>&1 | tail -n 15 | cut -c1-200; echo код ${PIPESTATUS[0]}; cat /opt/audiohub/VERSION", 1200), round(time.time() - t0), "с")
+        time.sleep(25); u = http_("GET", "/api/hello"); print("после обновления:", u[:2], s.run("systemctl --failed --no-legend --plain; systemctl is-active audiohub-web audiohub-engine audiohub-kiosk roonserver")); ok = ok and u[0] == 200
     v.stop()
 sys.exit(0 if ok else "Установленная система не прошла проверку")
