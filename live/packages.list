@@ -9,6 +9,11 @@ firmware-atheros
 firmware-brcm80211
 firmware-mediatek
 firmware-misc-nonfree
+firmware-amd-graphics
+firmware-nvidia-graphics
+firmware-intel-graphics
+libgl1-mesa-dri
+mesa-vulkan-drivers
 firmware-sof-signed
 intel-microcode
 amd64-microcode
