@@ -23,6 +23,9 @@ shairport-sync
 avahi-daemon
 libnss-mdns
 network-manager
+bluez
+python3-dbus
+python3-gi
 wpasupplicant
 samba
 cifs-utils

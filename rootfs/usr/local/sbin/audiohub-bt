@@ -1,0 +1,186 @@
+#!/usr/bin/python3 -I
+"""Bluetooth-клавиатуры и мыши: поиск, подключение, удаление. Другие устройства не подключаются.
+
+scan           печатает список JSON
+pair <адрес>   подключает; ход пишет в /run/audiohub-bt.json (там же код, который надо набрать на клавиатуре)
+remove <адрес>
+"""
+import json, os, re, sys, time
+import dbus, dbus.mainloop.glib, dbus.service
+from gi.repository import GLib
+
+STATE = os.environ.get("AUDIOHUB_BT_STATE", "/run/audiohub-bt.json")
+BUS, AGENT = "org.bluez", "/audiohub/agent"
+KINDS = {"input-keyboard": "Клавиатура", "input-mouse": "Мышь", "input-tablet": "Планшет", "input-gaming": "Пульт"}
+
+
+def state(**kw):
+    with open(STATE + ".new", "w") as f:
+        json.dump(kw, f, ensure_ascii=False)
+    os.replace(STATE + ".new", STATE)
+
+
+def objects(bus):
+    return dbus.Interface(bus.get_object(BUS, "/"), "org.freedesktop.DBus.ObjectManager").GetManagedObjects()
+
+
+def adapter(bus):
+    try:
+        path = next((p for p, i in objects(bus).items() if "org.bluez.Adapter1" in i), None)
+    except dbus.DBusException:
+        path = None
+    if not path:
+        sys.exit("Bluetooth-адаптер не найден")
+    obj = bus.get_object(BUS, path)
+    props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+    props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+    return path, dbus.Interface(obj, "org.bluez.Adapter1")
+
+
+def is_input(d):
+    # У Bluetooth LE вид устройства иногда задан только «внешним видом»: 0x03C0-0x03FF это устройства ввода.
+    return str(d.get("Icon", "")) in KINDS or 0x03C0 <= int(d.get("Appearance", 0)) <= 0x03FF
+
+
+def devices(bus):
+    out = []
+    for path, ifs in objects(bus).items():
+        d = ifs.get("org.bluez.Device1")
+        if d and is_input(d):
+            out.append({"mac": str(d["Address"]), "name": str(d.get("Alias") or d["Address"]), "path": str(path),
+                        "kind": KINDS.get(str(d.get("Icon", "")), "Устройство ввода"),
+                        "paired": bool(d.get("Paired")), "connected": bool(d.get("Connected"))})
+    return sorted(out, key=lambda x: (not x["paired"], x["name"]))
+
+
+def find(bus, mac):
+    d = next((d for d in devices(bus) if d["mac"] == mac), None)
+    if not d:
+        sys.exit("Устройство не найдено. Включите его режим подключения и повторите поиск")
+    return d
+
+
+class Rejected(dbus.DBusException):
+    _dbus_error_name = "org.bluez.Error.Rejected"
+
+
+class Agent(dbus.service.Object):
+    """Отвечает только тому устройству, которое выбрал человек."""
+    def __init__(self, bus, path, name):
+        super().__init__(bus, AGENT)
+        self.path, self.name = path, name
+
+    def check(self, device):
+        if str(device) != self.path:
+            raise Rejected("Другое устройство")
+
+    def show(self, code):
+        state(status="code", code=code, name=self.name)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Release(self):
+        pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Cancel(self):
+        pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
+    def DisplayPasskey(self, device, passkey, entered):
+        self.check(device)
+        self.show(f"{int(passkey):06d}")
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def DisplayPinCode(self, device, pin):
+        self.check(device)
+        self.show(str(pin))
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
+    def RequestPinCode(self, device):
+        self.check(device)
+        self.show("0000")
+        return "0000"
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
+    def RequestConfirmation(self, device, passkey):
+        self.check(device)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
+    def RequestAuthorization(self, device):
+        self.check(device)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def AuthorizeService(self, device, uuid):
+        self.check(device)
+
+
+def scan(bus):
+    _, a = adapter(bus)
+    try:
+        a.StartDiscovery()
+        time.sleep(float(os.environ.get("AUDIOHUB_BT_SCAN", "10")))
+    except dbus.DBusException as e:
+        if "InProgress" not in str(e.get_dbus_name()):
+            raise
+    finally:
+        found = devices(bus)
+        try:
+            a.StopDiscovery()
+        except dbus.DBusException:
+            pass
+    print(json.dumps([{k: v for k, v in d.items() if k != "path"} for d in found], ensure_ascii=False))
+
+
+def pair(bus, mac):
+    adapter(bus)
+    d = find(bus, mac)
+    name, obj = d["name"], bus.get_object(BUS, d["path"])
+    dev, props = dbus.Interface(obj, "org.bluez.Device1"), dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+    state(status="busy", name=name)
+    loop, result = GLib.MainLoop(), {}
+    agent = Agent(bus, d["path"], name)
+    mgr = dbus.Interface(bus.get_object(BUS, "/org/bluez"), "org.bluez.AgentManager1")
+    mgr.RegisterAgent(AGENT, "KeyboardDisplay")
+    mgr.RequestDefaultAgent(AGENT)
+
+    def fail(e):
+        result["error"] = e.get_dbus_name()
+        loop.quit()
+
+    def connect():
+        props.Set("org.bluez.Device1", "Trusted", dbus.Boolean(True))      # дальше подключается само
+        dev.Connect(reply_handler=loop.quit, error_handler=fail, timeout=40)
+
+    def pair_failed(e):
+        connect() if e.get_dbus_name().endswith("AlreadyExists") else fail(e)
+
+    connect() if d["paired"] else dev.Pair(reply_handler=connect, error_handler=pair_failed, timeout=90)
+    GLib.timeout_add_seconds(130, loop.quit)
+    loop.run()
+    agent.remove_from_connection()
+    if result:
+        state(status="error", name=name, error="Не получилось подключить. Включите режим подключения на устройстве и попробуйте ещё раз")
+        sys.exit(result["error"])
+    state(status="ok", name=name)
+
+
+def main():
+    if len(sys.argv) < 2 or (len(sys.argv) > 2 and not re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", sys.argv[2])):
+        sys.exit("Неверные параметры")
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    if sys.argv[1] == "scan":
+        scan(bus)
+    elif sys.argv[1] == "pair":
+        pair(bus, sys.argv[2])
+    elif sys.argv[1] == "remove":
+        _, a = adapter(bus)
+        a.RemoveDevice(dbus.ObjectPath(find(bus, sys.argv[2])["path"]))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except dbus.DBusException as e:
+        state(status="error", error="Ошибка Bluetooth")
+        sys.exit(str(e))

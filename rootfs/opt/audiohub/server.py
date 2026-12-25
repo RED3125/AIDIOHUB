@@ -665,7 +665,7 @@ class H(BaseHTTPRequestHandler):
                 threading.Thread(target=self.later_audio, daemon=True).start()
             return self.out(200 if r.get("ok") else 502, r)
         if p == "/api/sys":
-            r = ctl(str(b["action"]), **{k: v for k, v in b.items() if k in ("service", "on", "ssid", "password", "share", "user", "kind")})
+            r = ctl(str(b["action"]), **{k: v for k, v in b.items() if k in ("service", "on", "ssid", "password", "share", "user", "kind", "mac")})
             return self.out(200 if r.get("ok") else 502, r)
         if p == "/api/usb/copy":
             usb_copy(str(b["name"]))

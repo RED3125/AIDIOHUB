@@ -148,6 +148,7 @@ for c in ("cat /etc/audiohub/audio.env", "systemctl is-active audiohub-output ra
           "ls /opt /opt/roon-on-wine; nft list ruleset | head -30; systemctl --failed --no-legend --plain"):
     print(f"--- {c}\n{s.run(c)}", flush=True)
 print("экран 4K:", s.run("DISPLAY=:0 runuser -u kiosk -- sh -c 'xrandr | head -4; audiohub-scale'; systemctl is-active audiohub-screen audiohub-novnc; journalctl -b -u audiohub-screen -u audiohub-novnc -n 12 --no-pager"))
+print("bluetooth:", s.run("systemctl is-active bluetooth; systemctl show -P UnitFileState bluetooth; /usr/local/sbin/audiohub-bt scan"))
 print("размер по сети:", s.run("""python3 -c 'import socket,struct;s=socket.create_connection(("127.0.0.1",5900));s.recv(12);s.send(b"RFB 003.008\\n");s.recv(9);s.send(b"\\1");s.recv(4);s.send(b"\\1");print("WxH",struct.unpack(">HH",s.recv(4)))'"""))
 for ck_ in (None, ck):
     c = http.client.HTTPConnection("127.0.0.1", 8091, timeout=10); c.request("GET", "/vnc.html", headers={"Cookie": ck_} if ck_ else {}); print("экран в браузере, вход" if ck_ else "без входа", c.getresponse().status)

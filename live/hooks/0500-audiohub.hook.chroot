@@ -35,6 +35,6 @@ sed -i '/^ *- displaymanager *$/d' /etc/calamares/settings.conf
 rm -f /etc/network/interfaces.d/* ; : > /etc/machine-id
 systemctl disable raspotify shairport-sync smbd nmbd squeezelite tailscaled samba-ad-dc winbind 2>/dev/null || true
 systemctl mask squeezelite nmbd samba-ad-dc
-systemctl enable audiohub-ctl.socket audiohub-web audiohub-engine audiohub-vinylflow audiohub-output audiohub-kiosk audiohub-screen audiohub-novnc audiohub-roon-setup nftables avahi-daemon NetworkManager
+systemctl enable bluetooth audiohub-ctl.socket audiohub-web audiohub-engine audiohub-vinylflow audiohub-output audiohub-kiosk audiohub-screen audiohub-novnc audiohub-roon-setup nftables avahi-daemon NetworkManager
 systemctl set-default graphical.target
 apt-get clean
