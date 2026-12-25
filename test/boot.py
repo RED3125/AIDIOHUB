@@ -153,6 +153,7 @@ for c in ("cat /etc/audiohub/audio.env", "systemctl is-active audiohub-output ra
 print("экран 4K:", s.run("DISPLAY=:0 runuser -u kiosk -- sh -c 'xrandr | head -4; audiohub-scale'; systemctl is-active audiohub-screen audiohub-novnc; journalctl -b -u audiohub-screen -u audiohub-novnc -n 12 --no-pager"))
 print("YouTube Music:", s.run("systemctl is-active audiohub-ytm; curl -s -m 5 127.0.0.1:4416/ping"))
 print("наушники:", s.run("systemctl is-active bluealsa; systemctl show -P ExecStart bluealsa | cut -c1-200; journalctl -b -u bluealsa -n 5 --no-pager"))
+print("круглосуточно:", s.run("systemctl show -P RuntimeWatchdogUSec; cat /proc/sys/kernel/panic; systemctl is-active audiohub-watch.timer; systemctl show -P StartLimitIntervalUSec audiohub-engine; audiohub-watch; echo $?; grep -c tta $(find /opt/engines/music -path '*filesystem_local/constants.py' | head -1); audiohub-usb list"))
 print("bluetooth:", s.run("systemctl is-active bluetooth; systemctl show -P UnitFileState bluetooth; /usr/local/sbin/audiohub-bt scan"))
 print("размер по сети:", s.run("""python3 -c 'import socket,struct;s=socket.create_connection(("127.0.0.1",5900));s.recv(12);s.send(b"RFB 003.008\\n");s.recv(9);s.send(b"\\1");s.recv(4);s.send(b"\\1");print("WxH",struct.unpack(">HH",s.recv(4)))'"""))
 for ck_ in (None, ck):

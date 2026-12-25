@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
 """Подключает USB-диски с музыкой в /srv/music/USB. Только чтение: содержимое диска не меняется."""
-import os, re, subprocess, sys
+import json, os, re, subprocess, sys
 
 BASE = os.environ.get("AUDIOHUB_USB", "/srv/music/USB")
+SERVICE = {"c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "e3c9e316-0b5c-4db8-817d-f92df00215ae", "de94bba4-06d1-4d40-a16a-bfd50179d6ac", "0xef", "0x27"}      # EFI, служебные разделы Windows
 OWNED = "ro,nosuid,nodev,noexec,uid=audiohub,gid=audiohub,umask=022"
 OPTS = {"vfat": OWNED + ",utf8", "exfat": OWNED, "ntfs": OWNED, "hfsplus": "ro,nosuid,nodev,noexec",
         **{f: "ro,nosuid,nodev,noexec,noload" for f in ("ext3", "ext4")},
@@ -63,7 +64,21 @@ def detach(name):
                 pass
 
 
+def listing():
+    """Разделы внутри этого компьютера, которые можно подключить по желанию. Системные и служебные не показываем."""
+    rows, skip = [], system_disks()
+    for d in json.loads(out("lsblk", "-J", "-b", "-o", "NAME,TYPE,TRAN,FSTYPE,LABEL,UUID,SIZE,PARTTYPE,MOUNTPOINTS")).get("blockdevices", []):
+        if d["name"] in skip or d.get("tran") == "usb" or d["type"] not in ("disk", "raid0", "raid1"):
+            continue
+        for p in d.get("children") or [d]:
+            if (p.get("fstype") in OPTS and p.get("parttype") not in SERVICE and int(p["size"]) > 2e9 and not any(p.get("mountpoints") or [])):
+                rows.append({"name": p["name"], "label": p.get("label") or "", "uuid": p.get("uuid") or "", "fs": p["fstype"], "gb": round(int(p["size"]) / 1e9)})
+    print(json.dumps(rows, ensure_ascii=False))
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["list"]:
+        sys.exit(listing())
     action, name = sys.argv[1:3]
     if not re.fullmatch(r"[a-z]+[a-z0-9]*", name):
         sys.exit("Неверное имя устройства")

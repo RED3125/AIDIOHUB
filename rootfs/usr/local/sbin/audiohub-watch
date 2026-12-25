@@ -1,0 +1,23 @@
+#!/bin/bash
+# Служба может зависнуть, но не упасть, тогда systemd её не перезапустит. Три неудачи подряд: перезапускаем.
+D=${AUDIOHUB_WATCH_DIR:-/run/audiohub-watch}; mkdir -p "$D"
+check() {   # служба, адрес
+  systemctl is-active -q "$1" || { rm -f "$D/$1"; return; }
+  if curl -s -o /dev/null -m 15 "$2"; then rm -f "$D/$1"; return; fi
+  n=$(($(cat "$D/$1" 2>/dev/null || echo 0) + 1))
+  if [ "$n" -ge 3 ]; then echo "$1 не отвечает, перезапускаю"; rm -f "$D/$1"; systemctl restart "$1"; else echo "$n" > "$D/$1"; fi
+}
+# Во время обновления движок останавливают намеренно.
+systemctl is-active -q audiohub-update || check audiohub-engine http://127.0.0.1:8095/info
+check audiohub-web http://127.0.0.1/
+check audiohub-ytm http://127.0.0.1:4416/ping
+# Раз в сутки, ночью и в тишине, освежаем браузер на экране: за недели он набирает память.
+day=$(date +%F)
+if [ "$(date +%H)" = 04 ] && [ "$(cat "$D/day" 2>/dev/null)" != "$day" ] && ! grep -qs RUNNING /proc/asound/card*/pcm*/sub*/status \
+   && ! pgrep -u kiosk -f 'audacity|Roon\.exe|calamares|audiohub-google-login' >/dev/null; then
+  echo "$day" > "$D/day"
+  pkill -u kiosk -o -x chromium
+fi
+# Место на диске: чистим только скачанные пакеты.
+[ "$(df --output=pcent / | tr -dc 0-9)" -lt 95 ] || apt-get clean
+exit 0

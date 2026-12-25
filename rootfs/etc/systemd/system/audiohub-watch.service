@@ -1,0 +1,6 @@
+[Unit]
+Description=AudioHub: проверка, что всё отвечает
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/audiohub-watch

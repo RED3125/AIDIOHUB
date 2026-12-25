@@ -13,6 +13,7 @@ podman export "$cid" | tar -x --numeric-owner -C "$dir/music.new"
 podman inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | sed '/^$/d' > "$dir/music.env.new"
 touch "$dir/music.new/.dockerenv"
 podman rm "$cid" >/dev/null; podman rmi -f "$image" >/dev/null
+audiohub-formats "$dir/music.new"
 systemctl stop audiohub-engine
 rm -rf "$dir/music.old" /var/lib/audiohub-engine.old
 cp -a /var/lib/audiohub-engine /var/lib/audiohub-engine.old

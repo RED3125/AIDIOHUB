@@ -75,7 +75,7 @@ def status(_):
             bt = [d for d in json.loads(sh(BT, "list", timeout=5)) if d["audio"]]
         except (Fail, OSError, ValueError, subprocess.TimeoutExpired):
             pass
-    return {"bt_audio": bt, "arch": platform.machine(), "ips": ips, "tailscale": tailscale_state(), "nas": nas,
+    return {"bt_audio": bt, "local_disks": local_disks(), "arch": platform.machine(), "ips": ips, "tailscale": tailscale_state(), "nas": nas,
             "roon": {"bridge": os.path.isdir("/opt/RoonBridge"), "server": os.path.isdir("/opt/RoonServer"),
                      "app": os.path.exists("/usr/bin/wine"), "installing": active_or_starting("audiohub-roon-setup")},
             "services": {k: active(v[0]) for k, v in UNITS.items()}}
@@ -270,12 +270,47 @@ def roon_app(_):
     return {}
 
 
+DISK_RULES = "/etc/udev/rules.d/92-audiohub-disks.rules"      # выбранные внутренние диски подключаются и после перезагрузки
+
+
+def local_disks():
+    try:
+        return json.loads(sh("/usr/local/sbin/audiohub-usb", "list", timeout=8) or "[]")
+    except (Fail, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return []
+
+
+def remember_disk(uuid, on):
+    if not re.fullmatch(r"[0-9A-Za-z-]{4,40}", uuid):
+        return
+    try:
+        rows = [l for l in open(DISK_RULES).read().splitlines() if uuid not in l]
+    except OSError:
+        rows = []
+    if on:
+        rows.append(f'ACTION=="add", SUBSYSTEM=="block", ENV{{ID_FS_UUID}}=="{uuid}", TAG+="systemd", ENV{{SYSTEMD_WANTS}}+="audiohub-usb@%k.service"')
+    write(DISK_RULES, "\n".join(rows) + "\n")
+    sh("udevadm", "control", "--reload")
+
+
+def disk_on(a):
+    d = next((d for d in local_disks() if d["name"] == a.get("share")), None)
+    if not d:
+        raise Fail("Диск не найден")
+    sh("systemctl", "start", f"audiohub-usb@{d['name']}.service")
+    if not sh("findmnt", "-nro", "TARGET", "--source", "/dev/" + d["name"], check=False):
+        raise Fail("Диск не открылся. Возможно, он зашифрован или повреждён")
+    remember_disk(d["uuid"], True)
+    return {}
+
+
 def usb_eject(a):
     name = text(a.get("share"), "Диск", 60)
     target = "/srv/music/USB/" + name
     if not name or "/" in name or name.startswith(".") or not os.path.ismount(target):
         raise Fail("Диск не найден")
     dev = os.path.basename(os.path.realpath(sh("findmnt", "-nro", "SOURCE", "--mountpoint", target)))
+    remember_disk(sh("lsblk", "-ndo", "UUID", "/dev/" + dev, check=False), False)
     sh("systemctl", "stop", f"audiohub-usb@{dev}.service")
     if os.path.ismount(target):
         raise Fail("Диск ещё занят")
@@ -344,7 +379,7 @@ def installer(_):
 
 
 ACTIONS = {"installer": installer, "status": status, "output": output, "setup": setup, "service": service, "wifi_list": wifi_list, "wifi": wifi,
-           "tailscale": tailscale, "nas": nas, "roon": roon, "roon_app": roon_app, "usb_eject": usb_eject, "bt_scan": bt_scan, "bt_pair": bt_pair, "bt_state": bt_state,
+           "tailscale": tailscale, "nas": nas, "roon": roon, "roon_app": roon_app, "usb_eject": usb_eject, "disk_on": disk_on, "bt_scan": bt_scan, "bt_pair": bt_pair, "bt_state": bt_state,
            "bt_remove": bt_remove, "update": update,
            "reboot": lambda _: sh("systemctl", "reboot", "--no-block") and {} or {},
            "poweroff": lambda _: sh("systemctl", "poweroff", "--no-block") and {} or {}}

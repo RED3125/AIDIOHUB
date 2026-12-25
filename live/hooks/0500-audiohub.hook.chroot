@@ -25,6 +25,7 @@ for e in music vinylflow ytm; do
   install -d "/opt/engines/$e"/{proc,sys,dev,run,tmp,media,data}
   for f in resolv.conf hosts localtime; do rm -f "/opt/engines/$e/etc/$f"; touch "/opt/engines/$e/etc/$f"; done
 done
+audiohub-formats /opt/engines/music
 install -d /opt/engines/vinylflow/app/{incoming,output,config,temp_uploads}
 
 echo audiohub > /etc/hostname
@@ -38,5 +39,6 @@ systemctl mask squeezelite nmbd samba-ad-dc
 systemctl disable bluealsa-aplay 2>/dev/null || true
 systemctl enable bluetooth bluealsa audiohub-ctl.socket audiohub-web audiohub-engine audiohub-vinylflow audiohub-ytm audiohub-output audiohub-kiosk audiohub-screen audiohub-novnc audiohub-roon-setup nftables avahi-daemon NetworkManager
 systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+systemctl enable audiohub-watch.timer fstrim.timer
 systemctl set-default graphical.target
 apt-get clean

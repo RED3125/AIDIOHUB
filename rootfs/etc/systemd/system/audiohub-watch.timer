@@ -1,0 +1,9 @@
+[Unit]
+Description=AudioHub: проверка каждые 2 минуты
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

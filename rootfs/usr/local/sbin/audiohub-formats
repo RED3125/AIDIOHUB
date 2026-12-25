@@ -1,0 +1,8 @@
+#!/bin/sh
+# Движок не показывает часть форматов, хотя его ffmpeg их играет. Добавляем их в список. Запускается при сборке и после обновления.
+# audiohub-formats <папка движка>
+f=$(find "$1" -path '*/providers/filesystem_local/constants.py' -print -quit)
+[ -n "$f" ] || { echo "Список форматов движка не найден" >&2; exit 0; }
+grep -q '"tta"' "$f" && exit 0
+sed -i '/^TRACK_EXTENSIONS = {$/a\    "tta", "caf", "mka", "w64", "rf64", "au", "snd", "dts", "dtshd", "thd", "mlp", "shn", "webm", "m4b", "3gp",' "$f"
+grep -q '"tta"' "$f" || echo "Движок изменился, список форматов не расширен" >&2
