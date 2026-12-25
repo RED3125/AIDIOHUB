@@ -1,0 +1,126 @@
+#!/usr/bin/python3 -I
+"""Вход в YouTube Music через Google на экране устройства.
+
+Человек входит на настоящей странице Google в обычном окне Chromium. Пароль AudioHub не видит.
+После входа берём только куки youtube.com, отдаём их веб-серверу на этом же устройстве и стираем профиль.
+"""
+import glob, json, os, shutil, signal, sqlite3, subprocess, sys, time, urllib.request
+
+HOME = os.environ["HOME"]
+PROFILE = os.path.join(HOME, ".google-login")
+WEB = os.environ.get("AUDIOHUB_WEB", "http://localhost")
+KEY = os.environ.get("AUDIOHUB_KEY", "/run/audiohub/kiosk.key")
+CHROME = os.environ.get("AUDIOHUB_CHROME", "chromium")
+START = os.environ.get("AUDIOHUB_LOGIN_URL", "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F")
+BASE = [CHROME, "--no-first-run", "--no-default-browser-check", "--password-store=basic", f"--user-data-dir={PROFILE}",
+        *os.environ.get("AUDIOHUB_CHROME_ARGS", "").split()]
+
+
+def send(**kw):
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a):
+            return None
+    try:
+        with open(KEY) as f:
+            urllib.request.build_opener(NoRedirect).open(f"{WEB}/kiosk?k={f.read().strip()}", timeout=10)
+        raise SystemExit("нет ответа с сессией")
+    except urllib.error.HTTPError as e:
+        cookie = (e.headers.get("Set-Cookie") or "").split(";")[0]
+    req = urllib.request.Request(WEB + "/api/google/done", json.dumps(kw).encode(),
+                                 {"Content-Type": "application/json", "X-AudioHub": "1", "Cookie": cookie})
+    urllib.request.urlopen(req, timeout=10).close()
+
+
+def signed_in():
+    """Имя куки видно в базе без расшифровки. База занята браузером, поэтому открываем её как неизменяемую."""
+    for p in glob.glob(PROFILE + "/Default/Cookies") + glob.glob(PROFILE + "/Default/Network/Cookies"):
+        try:
+            db = sqlite3.connect(f"file:{p}?immutable=1", uri=True)
+            try:
+                n = db.execute("select count(*) from cookies where name='__Secure-3PAPISID' and host_key='.youtube.com'").fetchone()[0]
+            finally:
+                db.close()
+            if n:
+                return True
+        except sqlite3.Error:
+            pass
+    return False
+
+
+def stop(p):
+    if p.poll() is None:
+        p.send_signal(signal.SIGTERM)      # Chromium сам сохраняет куки и закрывается
+        try:
+            p.wait(15)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+def youtube_cookies():
+    """Открывает тот же профиль без окна и спрашивает куки у самого браузера через закрытый канал."""
+    to_r, to_w = os.pipe()
+    from_r, from_w = os.pipe()
+
+    def wire():      # Chromium ждёт команды на дескрипторе 3, а отвечает на 4
+        a, b = os.dup(to_r), os.dup(from_w)
+        a, b = os.dup2(a, 100), os.dup2(b, 101)
+        os.dup2(a, 3)
+        os.dup2(b, 4)
+    p = subprocess.Popen([*BASE, "--headless=new", "--remote-debugging-pipe", "about:blank"], preexec_fn=wire, close_fds=False,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(to_r)
+    os.close(from_w)
+    try:
+        os.write(to_w, b'{"id":1,"method":"Storage.getCookies"}\0')
+        signal.alarm(40)
+        buf = b""
+        while True:
+            part = os.read(from_r, 65536)
+            if not part:
+                raise OSError("браузер закрылся")
+            buf += part
+            while b"\0" in buf:
+                msg, buf = buf.split(b"\0", 1)
+                d = json.loads(msg)
+                if d.get("id") == 1:
+                    signal.alarm(0)
+                    return "; ".join(f"{c['name']}={c['value']}" for c in d["result"]["cookies"] if c["domain"] == ".youtube.com")
+    finally:
+        signal.alarm(0)
+        os.close(to_w)
+        os.close(from_r)
+        stop(p)
+
+
+def main():
+    shutil.rmtree(PROFILE, ignore_errors=True)
+    os.makedirs(PROFILE, 0o700)
+    p = None
+    try:
+        p = subprocess.Popen([*BASE, "--class=audiohub-google", "--disable-features=Translate", f"--force-device-scale-factor={sys.argv[1]}",
+                              "--new-window", START], stdin=subprocess.DEVNULL)
+        end = time.monotonic() + 900
+        while time.monotonic() < end and p.poll() is None and not signed_in():
+            time.sleep(2)
+        ok = signed_in()
+        if ok:
+            time.sleep(3)
+        stop(p)
+        cookie = youtube_cookies() if ok else ""
+        if "__Secure-3PAPISID" in cookie:
+            send(cookie=cookie)
+        else:
+            send(error="Вход не завершён. Попробуйте ещё раз")
+    except (OSError, ValueError, KeyError) as e:
+        print("Вход через Google:", e, file=sys.stderr)
+        send(error="Не получилось войти через Google. Попробуйте ещё раз")
+    finally:
+        if p:
+            stop(p)
+        shutil.rmtree(PROFILE, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    main()

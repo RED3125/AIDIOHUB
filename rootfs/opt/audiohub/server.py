@@ -429,6 +429,10 @@ def recordings():
     return [{"name": n, "mb": round(s / 1e6)} for _, n, s in sorted(r, reverse=True)[:20]]
 
 
+# ---------- вход через Google ----------
+GOOGLE = {"status": "idle"}      # куки живут только в памяти и только до подключения сервиса
+
+
 # ---------- экран ----------
 def screen(line):
     """Команда сеансу экрана. Без читателя открытие канала сразу даёт ошибку, а не зависает."""
@@ -684,6 +688,27 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/job/stop":
             JOB.stop()
             return self.out(200, {"ok": True})
+        if p == "/api/google/done":      # отвечает окно входа на самом устройстве
+            if not s["local"]:
+                return self.out(403, {"error": "Запрещено"})
+            if GOOGLE["status"] == "wait":
+                GOOGLE.clear()
+                GOOGLE.update({"status": "ok", "cookie": str(b["cookie"])} if b.get("cookie") else
+                              {"status": "error", "error": str(b.get("error", ""))[:200]})
+            return self.out(200, {"ok": True})
+        if p == "/api/google":
+            if b.get("do") in ("start", "stop"):
+                screen("google " + b["do"])
+                GOOGLE.clear()
+                GOOGLE["status"] = "wait" if b["do"] == "start" else "idle"
+            return self.out(200, {k: v for k, v in GOOGLE.items() if k != "cookie"})
+        if p == "/api/google/connect":
+            cookie = GOOGLE.pop("cookie", None)
+            GOOGLE["status"] = "idle"
+            if not cookie:
+                return self.out(400, {"error": "Сначала войдите через Google"})
+            return self.out(200, {"result": ma("config/flows/submit", flow_id=str(b["flow_id"]),
+                                               values={"username": "YouTube Music", "cookie": cookie, "po_token_server_url": "http://127.0.0.1:4416"})})
         if p == "/api/picture":
             if b.get("mode") not in ("fix", "30", "60"):
                 raise ValueError("mode")

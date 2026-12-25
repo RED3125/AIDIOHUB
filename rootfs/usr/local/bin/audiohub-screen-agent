@@ -15,6 +15,15 @@ def handle(line):
     if cmd == "picture" and arg in ("fix", "30", "60"):
         subprocess.Popen(["audiohub-screen-guard", arg], stdin=subprocess.DEVNULL)
         return
+    if cmd == "google" and arg in ("start", "stop"):
+        old = running.pop("google", None)
+        if old and old.poll() is None:
+            old.terminate()
+            old.wait(40)
+        if arg == "start":
+            scale = subprocess.run(["audiohub-scale"], capture_output=True, text=True).stdout.strip() or "1"
+            running["google"] = subprocess.Popen(["audiohub-google-login", scale], stdin=subprocess.DEVNULL)
+        return
     if cmd == "open" and arg in APPS:
         if arg in running and running[arg].poll() is None:      # уже открыто: выводим вперёд, а не запускаем заново
             subprocess.run(["wmctrl", "-x", "-R", {"roon": "roon.exe"}.get(arg, arg)], stderr=subprocess.DEVNULL)
