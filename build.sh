@@ -34,7 +34,7 @@ docker run --rm --privileged -e ROON_ON_WINE="$ROON_ON_WINE" -v "$PWD:/t" debian
   lb config --distribution trixie --architecture amd64 --archive-areas "main contrib non-free-firmware" \
     --debian-installer none --binary-image iso-hybrid --apt-recommends true --firmware-chroot false --firmware-binary false \
     --iso-volume AUDIOHUB --iso-application AudioHub --image-name audiohub \
-    --bootappend-live "boot=live quiet nocomponents=user-setup,sudo,policykit noautologin hostname=audiohub locales=ru_RU.UTF-8 keyboard-layouts=us,ru keyboard-options=grp:alt_shift_toggle"
+    --bootappend-live "boot=live quiet consoleblank=0 nocomponents=user-setup,sudo,policykit noautologin hostname=audiohub locales=ru_RU.UTF-8 keyboard-layouts=us,ru keyboard-options=grp:alt_shift_toggle"
   cp /t/live/packages.list config/package-lists/audiohub.list.chroot
   mkdir -p config/packages.chroot; cp /debs/*.deb config/packages.chroot/
   mkdir -p config/includes.chroot_after_packages/opt/engines config/hooks/normal

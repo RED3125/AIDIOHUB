@@ -1,6 +1,8 @@
 #!/bin/sh
 # Сеанс на экране устройства: оконный менеджер, браузер на весь экран, окна по командам AudioHub.
-xset s off -dpms
+xset s off s noblank 2>/dev/null
+xset -dpms 2>/dev/null
+audiohub-screen-guard &
 xsetroot -solid '#0d0d0f'
 xhost +si:localuser:root >/dev/null      # нужно программе установки
 scale=$(audiohub-scale)

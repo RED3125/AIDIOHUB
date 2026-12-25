@@ -1,0 +1,19 @@
+#!/bin/sh
+# Возвращает картинку, если монитор на миг пропал: сам X-сервер после этого выход обратно не включает.
+sleep 10
+bad=0
+while sleep 3; do
+  lost=0; any=0
+  for c in /sys/class/drm/card*-*; do
+    [ "$(cat "$c/status" 2>/dev/null)" = connected ] || continue
+    any=1
+    [ "$(cat "$c/enabled" 2>/dev/null)" = enabled ] && [ "$(cat "$c/dpms" 2>/dev/null)" = On ] || lost=1
+  done
+  if [ "$any" = 1 ] && [ "$lost" = 1 ]; then bad=$((bad + 1)); else bad=0; fi
+  # Не чаще раза в 30 секунд: второй монитор может быть выключен по своей причине.
+  if [ "$bad" = 1 ] || [ "$bad" = 11 ]; then
+    [ "$bad" = 11 ] && bad=1
+    echo "Монитор подключён, но картинки нет: включаю выход"
+    xrandr --auto
+  fi
+done
