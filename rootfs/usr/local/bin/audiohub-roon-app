@@ -16,4 +16,5 @@ if [ ! -x "$start" ] || [ -z "$exe" ]; then
     exit 1
   fi
 fi
+sed -i "s/^SCALEFACTOR=.*/SCALEFACTOR=$(audiohub-scale)/" "$start"
 exec "$start"

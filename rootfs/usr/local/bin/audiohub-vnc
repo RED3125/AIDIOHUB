@@ -1,0 +1,9 @@
+#!/bin/sh
+# Экран устройства для просмотра с другого компьютера. Больше Full HD не отдаём: 4K уменьшается ещё здесь, это быстрее.
+export DISPLAY=:0
+until xdpyinfo >/dev/null 2>&1; do sleep 1; done
+size=$(xdpyinfo | awk '/dimensions:/{print $2}')
+w=${size%x*}; h=${size#*x}
+set -- -display :0 -localhost -rfbport 5900 -forever -shared -nopw -noxrecord -quiet
+if [ "$w" -gt 1920 ]; then set -- "$@" -scale "1920x$((h * 1920 / w))"; fi
+exec x11vnc "$@"

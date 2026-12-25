@@ -281,7 +281,9 @@ def installer(_):
         raise Fail("Система уже установлена")
     if active("audiohub-installer"):
         return {}
+    scale = subprocess.run(["runuser", "-u", "kiosk", "--", "audiohub-scale"], capture_output=True, text=True).stdout.strip()
     sh("systemd-run", "--collect", "--quiet", "--unit", "audiohub-installer", "--setenv=DISPLAY=:0",
+       "--setenv=QT_SCALE_FACTOR=" + (scale if re.fullmatch(r"[\d.]+", scale) else "1"),
        "--setenv=QT_QPA_PLATFORM=xcb", "--setenv=HOME=/root", "--setenv=LANG=ru_RU.UTF-8", "/usr/bin/calamares")
     return {}
 

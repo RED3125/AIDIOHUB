@@ -15,10 +15,10 @@ class VM:
         self.name, self.n = name, 0
         self.log = open(f"{W}/{name}.qemu", "w")
         self.p = subprocess.Popen(["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "8192", "-machine", "q35",
-            "-vga", "virtio", "-display", "none", "-audiodev", "none,id=a", "-device", "ich9-intel-hda", "-device", "hda-output,audiodev=a",
+            "-device", "virtio-vga" + (",xres=3840,yres=2160" if name == "diag" else ""), "-display", "none", "-audiodev", "none,id=a", "-device", "ich9-intel-hda", "-device", "hda-output,audiodev=a",
             "-device", "qemu-xhci", "-device", "usb-audio,audiodev=a", "-qmp", f"unix:{W}/{name}.qmp,server,nowait",
             "-serial", f"unix:{W}/{name}.ser,server,nowait",
-            "-nic", "user,model=e1000e,hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:8095-:8095,hostfwd=tcp:127.0.0.1:8090-:8090", *args],
+            "-nic", "user,model=e1000e,hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:8095-:8095,hostfwd=tcp:127.0.0.1:8090-:8090,hostfwd=tcp:127.0.0.1:8091-:8091", *args],
             stdout=self.log, stderr=self.log)
         time.sleep(3)
         if self.p.poll() is not None:
@@ -147,6 +147,10 @@ for c in ("cat /etc/audiohub/audio.env", "systemctl is-active audiohub-output ra
           "journalctl -b -u 'audiohub-ctl@*' -n 20 --no-pager", "command -v whipper audacity calamares tailscale rsync xmessage wmctrl; python3 /usr/bin/whipper --version; runuser -u audiohub -- whipper drive list",
           "ls /opt /opt/roon-on-wine; nft list ruleset | head -30; systemctl --failed --no-legend --plain"):
     print(f"--- {c}\n{s.run(c)}", flush=True)
+print("экран 4K:", s.run("DISPLAY=:0 runuser -u kiosk -- sh -c 'xrandr | head -4; audiohub-scale'; systemctl is-active audiohub-screen audiohub-novnc; journalctl -b -u audiohub-screen -u audiohub-novnc -n 12 --no-pager"))
+print("размер по сети:", s.run("""python3 -c 'import socket,struct;s=socket.create_connection(("127.0.0.1",5900));s.recv(12);s.send(b"RFB 003.008\\n");s.recv(9);s.send(b"\\1");s.recv(4);s.send(b"\\1");print("WxH",struct.unpack(">HH",s.recv(4)))'"""))
+for ck_ in (None, ck):
+    c = http.client.HTTPConnection("127.0.0.1", 8091, timeout=10); c.request("GET", "/vnc.html", headers={"Cookie": ck_} if ck_ else {}); print("экран в браузере, вход" if ck_ else "без входа", c.getresponse().status)
 key = s.run("cat /run/audiohub/kiosk.key; echo").split()
 key = next((x for x in key if re.fullmatch(r"[\w-]{43}", x)), "")
 lk = http_("GET", "/kiosk?k=" + key)[2].split(";")[0]

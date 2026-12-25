@@ -1,0 +1,19 @@
+[Unit]
+Description=AudioHub: просмотр экрана по сети
+After=audiohub-kiosk.service
+PartOf=audiohub-kiosk.service
+StartLimitIntervalSec=0
+
+[Service]
+User=kiosk
+Environment=HOME=/var/lib/kiosk
+# Слушает только само устройство. Наружу экран отдаёт интерфейс AudioHub после входа по паролю.
+ExecStart=/usr/local/bin/audiohub-vnc
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+Nice=5
+
+[Install]
+WantedBy=audiohub-kiosk.service

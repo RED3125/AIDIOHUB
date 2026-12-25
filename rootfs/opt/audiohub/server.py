@@ -19,6 +19,8 @@ PORT = int(E("AUDIOHUB_PORT", "80"))
 VF_PORT = int(E("AUDIOHUB_VF_PORT", "8090"))
 MA = ("127.0.0.1", int(E("AUDIOHUB_MA_PORT", "8095")))
 VF = ("127.0.0.1", 8000)
+SCREEN = ("127.0.0.1", 6080)
+SCREEN_PORT = int(E("AUDIOHUB_SCREEN_PORT", "8091"))
 CFG = os.path.join(STATE, "config.json")
 LOCK = threading.RLock()
 MA_OK = re.compile(r"^(players/(all|get|cmd/[a-z_]+)|player_queues/[a-z_]+|music/[a-z_/]+|"
@@ -582,7 +584,7 @@ class H(BaseHTTPRequestHandler):
         return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(),
                 "local": s["local"], "volume_mode": CONF.get("volume_mode", "player"),
                 "outputs": [{**c, "caps": dac_caps(c["card"])} for c in cards() if not c["input"]], "new_dac": new_dac(), "output": first(ETC + "/output"),
-                "ma_password": CONF.get("ma_password"), "ma_port": MA[1], "vf_port": VF_PORT, "name": CONF.get("name", "AudioHub"),
+                "ma_password": CONF.get("ma_password"), "ma_port": MA[1], "vf_port": VF_PORT, "screen_port": SCREEN_PORT, "name": CONF.get("name", "AudioHub"),
                 "sys": sys_, "disks": usb_disks(), "job": {"kind": JOB.kind, "busy": JOB.busy()}, "version": first("/opt/audiohub/VERSION", "dev")}
 
     def do_POST(self):
@@ -678,9 +680,9 @@ class H(BaseHTTPRequestHandler):
             JOB.stop()
             return self.out(200, {"ok": True})
         if p == "/api/launch":
-            if not s["local"]:
-                return self.out(400, {"error": "Это окно открывается на экране самого устройства"})
             if b["app"] == "installer":
+                if not s["local"]:       # установка стирает диск, поэтому запускаем её только с самого экрана
+                    return self.out(400, {"error": "Установка запускается на экране самого устройства"})
                 r = ctl("installer")
                 return self.out(200 if r.get("ok") else 502, r)
             if b["app"] not in ("audacity", "roon"):
@@ -702,6 +704,8 @@ class H(BaseHTTPRequestHandler):
 
 class VFProxy(H):
     """VinylFlow не умеет авторизацию, поэтому наружу он виден только через этот прокси."""
+    upstream, title = VF, "VinylFlow"
+
     def relay(self):
         if not self.session() or not CONF.get("password"):
             self.close_connection = True
@@ -712,16 +716,16 @@ class VFProxy(H):
             return self.out(403, {"error": "Чужой источник"})
         self.close_connection = True
         try:
-            up = socket.create_connection(VF, timeout=10)
+            up = socket.create_connection(self.upstream, timeout=10)
         except OSError:
-            return self.out(502, "VinylFlow ещё запускается".encode(), "text/plain; charset=utf-8")
+            return self.out(502, f"{self.title} ещё запускается".encode(), "text/plain; charset=utf-8")
         ws = self.headers.get("Upgrade", "").lower() == "websocket"
-        head = [f"{self.command} {self.path} HTTP/1.1", "Host: localhost:8000"]
+        head = [f"{self.command} {self.path} HTTP/1.1", f"Host: localhost:{self.upstream[1]}"]
         for k, v in self.headers.items():
             if k.lower() not in ("host", "origin", "cookie", "connection", "referer"):
                 head.append(f"{k}: {v}")
         if org:
-            head.append("Origin: http://localhost:8000")
+            head.append(f"Origin: http://localhost:{self.upstream[1]}")
         head.append("Connection: " + ("Upgrade" if ws else "close"))
         up.settimeout(None if ws else 900)
         self.connection.settimeout(None if ws else 900)
@@ -756,6 +760,11 @@ class VFProxy(H):
     do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = relay
 
 
+class ScreenProxy(VFProxy):
+    """Экран устройства (noVNC): тоже только после входа."""
+    upstream, title = SCREEN, "Экран"
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
@@ -787,6 +796,7 @@ def main():
     threading.Thread(target=usb_watch, daemon=True).start()
     threading.Thread(target=dac_watch, daemon=True).start()
     threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
+    threading.Thread(target=Server(("", SCREEN_PORT), ScreenProxy).serve_forever, daemon=True).start()
     Server(("", PORT), H).serve_forever()
 
 

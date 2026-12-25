@@ -50,6 +50,10 @@ x11-xserver-utils
 openbox
 unclutter-xfixes
 wmctrl
+x11vnc
+novnc
+websockify
+xauth
 x11-utils
 chromium
 fonts-inter

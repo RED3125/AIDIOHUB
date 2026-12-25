@@ -1,0 +1,7 @@
+#!/bin/sh
+# Масштаб для экрана: 4K показываем в 2 раза крупнее, чтобы всё выглядело как на Full HD.
+w=$(DISPLAY=${DISPLAY:-:0} xrandr 2>/dev/null | awk '/\*/{split($1,a,"x");print a[1];exit}')
+case ${w:-0} in
+  *[!0-9]*) echo 1 ;;
+  *) if [ "$w" -ge 3200 ]; then echo 2; elif [ "$w" -ge 2500 ]; then echo 1.33; else echo 1; fi ;;
+esac
