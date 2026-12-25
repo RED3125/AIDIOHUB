@@ -10,7 +10,7 @@ EnvironmentFile=/etc/audiohub/audio.env
 # Пока выход не выбран, служба просто не запускается.
 ExecCondition=/usr/bin/grep -q ^AUDIOHUB_ALSA=. /etc/audiohub/audio.env
 # hw: напрямую в ЦАП без микшера; -C 2 освобождает ЦАП для Roon, AirPlay и Spotify через 2 с тишины.
-ExecStart=/usr/bin/squeezelite -n ${AUDIOHUB_NAME} -o ${AUDIOHUB_ALSA} -s 127.0.0.1 -C 2
+ExecStart=/usr/bin/squeezelite -n ${AUDIOHUB_NAME} -o ${AUDIOHUB_ALSA} -s 127.0.0.1 -C 2 $AUDIOHUB_RATE
 Restart=always
 RestartSec=5
 LimitRTPRIO=95

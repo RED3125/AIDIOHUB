@@ -252,10 +252,14 @@ def best_output(outs):
     return next(iter(sorted((c for c in outs if c["usb"]), key=lambda c: c["card"] in recorders)), None)
 
 
-def new_dac():
+def bt_outputs(sys_):
+    return [{"id": "bt:" + d["mac"], "name": d["name"], "bt": True, "usb": False} for d in sys_.get("bt_audio") or [] if d["connected"]]
+
+
+def new_dac(bt=()):
     """USB-ЦАП, который стоит предложить: выбранный выход пуст или сейчас не подключён."""
     outs, cur = [c for c in cards() if not c["input"]], first(ETC + "/output")
-    if any(c["id"] == cur for c in outs):
+    if any(c["id"] == cur for c in [*outs, *bt]):
         return None
     return best_output(outs)
 
@@ -581,9 +585,10 @@ class H(BaseHTTPRequestHandler):
         except (MAError, OSError):
             p, up = None, False
         sys_ = ctl("status")
+        bt = bt_outputs(sys_)
         return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(),
                 "local": s["local"], "volume_mode": CONF.get("volume_mode", "player"),
-                "outputs": [{**c, "caps": dac_caps(c["card"])} for c in cards() if not c["input"]], "new_dac": new_dac(), "output": first(ETC + "/output"),
+                "outputs": [{**c, "caps": dac_caps(c["card"])} for c in cards() if not c["input"]] + bt, "new_dac": new_dac(bt), "output": first(ETC + "/output"),
                 "ma_password": CONF.get("ma_password"), "ma_port": MA[1], "vf_port": VF_PORT, "screen_port": SCREEN_PORT, "name": CONF.get("name", "AudioHub"),
                 "sys": sys_, "disks": usb_disks(), "job": {"kind": JOB.kind, "busy": JOB.busy()}, "version": first("/opt/audiohub/VERSION", "dev")}
 
@@ -658,7 +663,7 @@ class H(BaseHTTPRequestHandler):
                 return self.out(403, {"error": "Команда не разрешена"})
             return self.out(200, {"result": ma(c, **(b.get("args") or {}))})
         if p == "/api/audio":
-            mode = "fixed" if b.get("volume_mode") == "fixed" else "player"
+            mode = "fixed" if b.get("volume_mode") == "fixed" and not str(b["output"]).startswith("bt:") else "player"
             r = ctl("output", output=str(b["output"]), volume=mode, name=CONF.get("name", "AudioHub"))
             if r.get("ok"):
                 save(volume_mode=mode)

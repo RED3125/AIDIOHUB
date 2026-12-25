@@ -69,7 +69,13 @@ def status(_):
         nas = open(ETC + "/nas.share").read().strip()
     except OSError:
         pass
-    return {"arch": platform.machine(), "ips": ips, "tailscale": tailscale_state(), "nas": nas,
+    bt = []
+    if os.path.isdir("/sys/class/bluetooth") and os.listdir("/sys/class/bluetooth"):
+        try:
+            bt = [d for d in json.loads(sh(BT, "list", timeout=5)) if d["audio"]]
+        except (Fail, OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return {"bt_audio": bt, "arch": platform.machine(), "ips": ips, "tailscale": tailscale_state(), "nas": nas,
             "roon": {"bridge": os.path.isdir("/opt/RoonBridge"), "server": os.path.isdir("/opt/RoonServer"),
                      "app": os.path.exists("/usr/bin/wine"), "installing": active_or_starting("audiohub-roon-setup")},
             "services": {k: active(v[0]) for k, v in UNITS.items()}}
@@ -96,21 +102,28 @@ def stereo_route(hw, channels):
             f'pcm.audiohub_plug {{ type plug; slave.pcm "audiohub_out" }}\n')
 
 
+def bluetooth_pcm(addr):
+    """Наушники по Bluetooth: всегда 44,1 кГц / 16 бит, это формат самого Bluetooth."""
+    return (f'pcm.audiohub_out {{ type bluealsa; device "{addr}"; profile "a2dp" }}\n'
+            f'pcm.audiohub_plug {{ type plug; slave.pcm "audiohub_out" }}\n')
+
+
 def output(a):
     out = text(a.get("output"), "Выход", 40)
-    if out and not re.fullmatch(r"[A-Za-z0-9_-]{1,15},\d{1,2}", out):
+    bt = out[3:] if re.fullmatch(r"bt:([0-9A-F]{2}:){5}[0-9A-F]{2}", out) else ""
+    if out and not bt and not re.fullmatch(r"[A-Za-z0-9_-]{1,15},\d{1,2}", out):
         raise Fail("Неизвестный аудиовыход")
-    fixed = a.get("volume") == "fixed"
+    fixed = a.get("volume") == "fixed" and not bt      # полный уровень прямо в уши не подаём
     name = re.sub(r"[^\w -]", "", text(a.get("name"), "Название", 40)) or "AudioHub"
     write(ETC + "/output", out + "\n")
-    card, _, dev = out.partition(",")
-    hw = f"hw:CARD={card},DEV={dev}" if out else ""
-    plug = f"plughw:CARD={card},DEV={dev}" if out else "null"
-    channels = multichannel(card) if out else 0
-    write("/etc/asound.conf", stereo_route(hw, channels) if channels else "")
-    if channels:
+    card, _, dev = ("" if bt else out).partition(",")
+    hw = f"hw:CARD={card},DEV={dev}" if card else ""
+    plug = f"plughw:CARD={card},DEV={dev}" if card else "null"
+    channels = multichannel(card) if card else 0
+    write("/etc/asound.conf", bluetooth_pcm(bt) if bt else stereo_route(hw, channels) if channels else "")
+    if channels or bt:
         hw, plug = "audiohub_out", "audiohub_plug"
-    write(ETC + "/audio.env", f'AUDIOHUB_ALSA={hw}\nAUDIOHUB_NAME={q(name)}\n')
+    write(ETC + "/audio.env", f'AUDIOHUB_ALSA={hw}\nAUDIOHUB_NAME={q(name)}\nAUDIOHUB_RATE={"-r 44100" if bt else ""}\n')
     # Без нормализации и без программной громкости, если выбран режим «бит-в-бит».
     write("/etc/raspotify/conf", "\n".join([
         f"LIBRESPOT_NAME={q(name)}", "LIBRESPOT_BACKEND=alsa", f"LIBRESPOT_DEVICE={plug}", "LIBRESPOT_BITRATE=320",
@@ -119,7 +132,7 @@ def output(a):
     write("/etc/shairport-sync.conf",
           f'general = {{ name = {q(name)}; ignore_volume_control = "{"yes" if fixed else "no"}"; }};\n'
           f'alsa = {{ output_device = {q(plug)}; }};\n')
-    if out:      # аппаратный регулятор ЦАП, если есть: полный уровень только в фиксированном режиме
+    if card:      # аппаратный регулятор ЦАП, если есть: полный уровень только в фиксированном режиме
         for ctl_ in ("Master", "PCM", "Digital"):
             subprocess.run(["amixer", "-q", "-D", f"hw:{card}", "sset", ctl_, "100%", "unmute"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

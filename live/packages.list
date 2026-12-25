@@ -24,6 +24,8 @@ avahi-daemon
 libnss-mdns
 network-manager
 bluez
+bluez-alsa-utils
+libasound2-plugin-bluez
 python3-dbus
 python3-gi
 wpasupplicant

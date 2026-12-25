@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -I
-"""Bluetooth-клавиатуры и мыши: поиск, подключение, удаление. Другие устройства не подключаются.
+"""Bluetooth: клавиатуры, мыши, наушники и колонки. Телефоны и остальное не подключаются.
 
 scan           печатает список JSON
 pair <адрес>   подключает; ход пишет в /run/audiohub-bt.json (там же код, который надо набрать на клавиатуре)
 remove <адрес>
+list           печатает сохранённые устройства, без поиска
 """
 import json, os, re, sys, time
 import dbus, dbus.mainloop.glib, dbus.service
@@ -11,7 +12,9 @@ from gi.repository import GLib
 
 STATE = os.environ.get("AUDIOHUB_BT_STATE", "/run/audiohub-bt.json")
 BUS, AGENT = "org.bluez", "/audiohub/agent"
-KINDS = {"input-keyboard": "Клавиатура", "input-mouse": "Мышь", "input-tablet": "Планшет", "input-gaming": "Пульт"}
+KINDS = {"input-keyboard": "Клавиатура", "input-mouse": "Мышь", "input-tablet": "Планшет", "input-gaming": "Пульт",
+         "audio-headphones": "Наушники", "audio-headset": "Наушники", "audio-speakers": "Колонка", "audio-card": "Колонка"}
+A2DP_SINK = "0000110b-0000-1000-8000-00805f9b34fb"      # устройство умеет принимать музыку
 
 
 def state(**kw):
@@ -42,13 +45,18 @@ def is_input(d):
     return str(d.get("Icon", "")) in KINDS or 0x03C0 <= int(d.get("Appearance", 0)) <= 0x03FF
 
 
+def is_audio(d):
+    return str(d.get("Icon", "")).startswith("audio-") or A2DP_SINK in [str(u).lower() for u in d.get("UUIDs", [])]
+
+
 def devices(bus):
     out = []
     for path, ifs in objects(bus).items():
         d = ifs.get("org.bluez.Device1")
-        if d and is_input(d):
+        if d and (is_input(d) or is_audio(d)):
             out.append({"mac": str(d["Address"]), "name": str(d.get("Alias") or d["Address"]), "path": str(path),
-                        "kind": KINDS.get(str(d.get("Icon", "")), "Устройство ввода"),
+                        "kind": KINDS.get(str(d.get("Icon", "")), "Звук" if is_audio(d) else "Устройство ввода"),
+                        "audio": is_audio(d),
                         "paired": bool(d.get("Paired")), "connected": bool(d.get("Connected"))})
     return sorted(out, key=lambda x: (not x["paired"], x["name"]))
 
@@ -128,6 +136,10 @@ def scan(bus):
             a.StopDiscovery()
         except dbus.DBusException:
             pass
+    listing(found)
+
+
+def listing(found):
     print(json.dumps([{k: v for k, v in d.items() if k != "path"} for d in found], ensure_ascii=False))
 
 
@@ -161,7 +173,7 @@ def pair(bus, mac):
     if result:
         state(status="error", name=name, error="Не получилось подключить. Включите режим подключения на устройстве и попробуйте ещё раз")
         sys.exit(result["error"])
-    state(status="ok", name=name)
+    state(status="ok", name=name, audio=d["audio"], mac=mac)
 
 
 def main():
@@ -171,6 +183,8 @@ def main():
     bus = dbus.SystemBus()
     if sys.argv[1] == "scan":
         scan(bus)
+    elif sys.argv[1] == "list":
+        listing([d for d in devices(bus) if d["paired"]])
     elif sys.argv[1] == "pair":
         pair(bus, sys.argv[2])
     elif sys.argv[1] == "remove":
@@ -182,5 +196,6 @@ if __name__ == "__main__":
     try:
         main()
     except dbus.DBusException as e:
-        state(status="error", error="Ошибка Bluetooth")
+        if sys.argv[1] == "pair":
+            state(status="error", error="Ошибка Bluetooth")
         sys.exit(str(e))
