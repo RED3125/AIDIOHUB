@@ -1,0 +1,13 @@
+name: Проба Wine
+on:
+  push:
+    branches: [probe2]
+permissions:
+  contents: read
+jobs:
+  p:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          docker run --rm debian:trixie bash -c 'dpkg --add-architecture i386; apt-get -qq update; DEBIAN_FRONTEND=noninteractive apt-get -qqy --no-install-recommends install wine wine64 wine32:i386 >/dev/null 2>&1; echo RES; find / -xdev -iname "*wminet_utils*" 2>/dev/null; dpkg -S $(find / -xdev -iname "*wminet_utils*" 2>/dev/null); ls -la /usr/lib/x86_64-linux-gnu/wine /usr/lib/wine 2>&1 | head -30; readlink -f $(command -v wine)'
