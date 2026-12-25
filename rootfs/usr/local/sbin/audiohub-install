@@ -1,0 +1,134 @@
+#!/bin/bash
+# Установка AudioHub с флешки на диск. Выбранный диск стирается целиком.
+#   audiohub-install list                     диски, на которые можно поставить (JSON)
+#   audiohub-install run <диск> [пояс]        ход пишется в /run/audiohub-install.json
+set -Eeuo pipefail
+STATE=/run/audiohub-install.json
+T=/run/audiohub-target
+LIVE=/run/live/medium
+MIN=16000000000
+
+say() { python3 -c 'import json,sys,os
+p=sys.argv[1]; open(p+".new","w").write(json.dumps(dict(zip(("status","step","pct","error"),(sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[5]))),ensure_ascii=False)); os.replace(p+".new",p)' "$STATE" "$1" "$2" "$3" "${4:-}"; echo "== $2"; }
+
+live_disks() {
+  local src; src=$(findmnt -nro SOURCE --mountpoint "$LIVE" || true)
+  [ -n "$src" ] && lsblk -nrso NAME,TYPE "$src" | awk '$2=="disk"||$2=="rom"{print $1}'
+}
+
+list() {
+  lsblk -J -b -o NAME,TYPE,SIZE,MODEL,TRAN,RO,FSTYPE,LABEL | python3 -c '
+import json, sys
+skip = set(sys.argv[2].split()); out = []
+for d in json.load(sys.stdin)["blockdevices"]:
+    if d["type"] != "disk" or d["name"] in skip or d["ro"] or int(d["size"]) < int(sys.argv[1]) or d["name"].startswith(("zram", "loop", "ram")):
+        continue
+    parts = [p for p in d.get("children") or [] if p.get("fstype")]
+    names = [p.get("label") or {"ntfs": "Windows", "vfat": "", "ext4": "Linux"}.get(p["fstype"], p["fstype"]) for p in parts]
+    out.append({"name": d["name"], "model": (d.get("model") or "Диск").strip(), "gb": round(int(d["size"]) / 1e9), "usb": d.get("tran") == "usb",
+                "has": sorted({n for n in names if n}), "parts": len(d.get("children") or [])})
+print(json.dumps(out, ensure_ascii=False))' "$MIN" "$(live_disks | tr '\n' ' ')"
+}
+
+unmount_target() {
+  local m
+  for m in $(findmnt -Rnro TARGET "$T" 2>/dev/null | sort -r); do umount "$m" 2>/dev/null || umount -l "$m" || true; done
+}
+
+copy() { rsync -aHAX --numeric-ids "$@" || [ $? = 24 ]; }      # 24: файл исчез во время копирования, это не ошибка
+
+step="Подготовка"
+failed() {
+  local line; line=$(tail -n 1 /run/audiohub-install.err 2>/dev/null | tr -d '\000-\037' | cut -c1-300)
+  say error "$step" 0 "${line:-Неизвестная ошибка}"
+  systemctl start audiohub-engine 2>/dev/null || true
+  unmount_target
+  exit 1
+}
+
+run() {
+  local disk=$1 zone=${2:-Europe/Paris} dev p src unit
+  trap failed ERR
+  exec 2> >(tee /run/audiohub-install.err >&2)
+  [ -d "$LIVE" ] || { echo "Система уже установлена" >&2; false; }
+  if [[ ! $disk =~ ^[a-z0-9]+$ ]]; then echo "Неверное имя диска" >&2; false; fi
+  list | python3 -c 'import json,sys; sys.exit(0 if sys.argv[1] in [d["name"] for d in json.load(sys.stdin)] else "Этот диск выбрать нельзя")' "$disk"
+  [[ $zone =~ ^[A-Za-z0-9_+/-]+$ && $zone != *..* && -f /usr/share/zoneinfo/$zone ]] || zone=Europe/Paris
+  dev=/dev/$disk; p=$dev; [[ $disk =~ [0-9]$ ]] && p=${dev}p
+  src=$(findmnt -nro TARGET -t squashfs | head -n 1)
+  [ -d "$src/usr" ]
+
+  step="Размечаю диск"; say busy "$step" 1
+  unmount_target
+  lsblk -nrpo NAME,MOUNTPOINTS "$dev" | while read -r n m; do
+    if [ "$m" = "[SWAP]" ]; then swapoff "$n"; elif [ -n "$m" ]; then systemctl stop "audiohub-usb@${n#/dev/}.service" 2>/dev/null || true; if findmnt -n --source "$n" >/dev/null; then umount "$n"; fi; fi
+  done
+  for n in $(lsblk -nrpo NAME "$dev" | tac); do wipefs -aqf "$n" || [ "$n" != "$dev" ]; done
+  sfdisk -q --wipe always --wipe-partitions always "$dev" <<EOF
+label: gpt
+size=1MiB, type=21686148-6449-6E6F-744E-656564454649, name=bios
+size=512MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=efi
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=audiohub
+EOF
+  partprobe "$dev" 2>/dev/null || true; udevadm settle -t 20
+  for _ in $(seq 20); do [ -b "${p}3" ] && break; sleep 0.5; done
+  mkfs.vfat -F 32 -n AH-EFI "${p}2" >/dev/null
+  mkfs.ext4 -qF -L AudioHub "${p}3"
+  mkdir -p "$T"; mount -o noatime "${p}3" "$T"
+  mkdir -p "$T/boot/efi"; mount "${p}2" "$T/boot/efi"
+
+  step="Копирую систему"; say busy "$step" 3
+  rsync -aHAX --numeric-ids --no-inc-recursive --info=progress2 --exclude=/boot/efi "$src/" "$T/" | stdbuf -oL tr '\r' '\n' | while read -r _ pct _; do
+    pct=${pct%\%}; if [[ $pct =~ ^[0-9]+$ ]] && [ "$pct" != "${last:-}" ]; then last=$pct; say busy "$step" $((3 + pct * 80 / 100)) >/dev/null; fi
+  done
+
+  step="Переношу ваши настройки"; say busy "$step" 84
+  systemctl stop audiohub-engine
+  for d in /etc/audiohub /etc/asound.conf /etc/raspotify /etc/shairport-sync.conf /etc/NetworkManager/system-connections /var/lib/audiohub /var/lib/audiohub-engine \
+           /var/lib/audiohub-vinyl /var/lib/samba /var/lib/bluetooth /var/lib/bluealsa /var/lib/tailscale /srv/vinyl /srv/music; do
+    if [ -e "$d" ]; then mkdir -p "$T$(dirname "$d")"; copy --exclude=/music/USB/* --exclude=/music/NAS/* "$d" "$T$(dirname "$d")/"; fi
+  done
+  systemctl start audiohub-engine
+  rm -f "$T/etc/audiohub/nas.share" "$T/etc/audiohub/nas.cred"
+  for unit in raspotify shairport-sync smbd tailscaled; do
+    if systemctl is-enabled -q "$unit" 2>/dev/null; then systemctl --root="$T" enable "$unit" >/dev/null 2>&1; fi
+  done
+
+  step="Настраиваю загрузку"; say busy "$step" 88
+  fallocate -l 2G "$T/swapfile"; chmod 600 "$T/swapfile"; mkswap -q "$T/swapfile"
+  cat > "$T/etc/fstab" <<EOF
+UUID=$(blkid -s UUID -o value "${p}3") / ext4 defaults,noatime,errors=remount-ro 0 1
+UUID=$(blkid -s UUID -o value "${p}2") /boot/efi vfat umask=0077,nofail 0 2
+/swapfile none swap sw 0 0
+EOF
+  echo 'LANG=ru_RU.UTF-8' > "$T/etc/default/locale"
+  printf 'XKBMODEL="pc105"\nXKBLAYOUT="us,ru"\nXKBVARIANT=""\nXKBOPTIONS="grp:alt_shift_toggle"\nBACKSPACE="guess"\n' > "$T/etc/default/keyboard"
+  ln -sf "/usr/share/zoneinfo/$zone" "$T/etc/localtime"; echo "$zone" > "$T/etc/timezone"
+  mkdir -p "$T/etc/default/grub.d"
+  printf 'GRUB_TIMEOUT=2\nGRUB_DISTRIBUTOR=AudioHub\nGRUB_CMDLINE_LINUX_DEFAULT="quiet consoleblank=0"\nGRUB_DISABLE_OS_PROBER=true\n' > "$T/etc/default/grub.d/audiohub.cfg"
+  for d in dev dev/pts proc sys run; do mount --bind "/$d" "$T/$d"; done
+  if [ -d /sys/firmware/efi/efivars ]; then mount --bind /sys/firmware/efi/efivars "$T/sys/firmware/efi/efivars" || true; fi
+  # Части, нужные только флешке: с ними система на диске не обновит ядро.
+  chroot "$T" sh -c 'l=$(dpkg-query -Wf "\${Package} \${db:Status-Abbrev}\n" "live-*" | awk "\$2==\"ii\"{print \$1}"); [ -z "$l" ] || DEBIAN_FRONTEND=noninteractive dpkg --purge --force-depends $l' >&2
+  say busy "$step" 91
+  chroot "$T" update-initramfs -u -k all >&2 || chroot "$T" update-initramfs -c -k all >&2
+  say busy "$step" 95
+  local sb=(--no-uefi-secure-boot); [ -e "$T/usr/lib/shim/shimx64.efi.signed" ] && sb=(--uefi-secure-boot)
+  local efi=(grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=debian --recheck "${sb[@]}")
+  chroot "$T" "${efi[@]}" --no-nvram --removable >&2
+  if [ -d /sys/firmware/efi ]; then chroot "$T" "${efi[@]}" >&2 || chroot "$T" "${efi[@]}" --no-nvram >&2; else chroot "$T" "${efi[@]}" --no-nvram >&2; fi
+  chroot "$T" grub-install --target=i386-pc --recheck "$dev" >&2
+  chroot "$T" update-grub >&2
+  grep -q "root=UUID=$(blkid -s UUID -o value "${p}3")" "$T/boot/grub/grub.cfg"
+
+  step="Завершаю"; say busy "$step" 98
+  sync; unmount_target
+  trap - ERR
+  say ok "Готово" 100
+}
+
+case ${1:-} in
+  list) list ;;
+  run) run "$2" "${3:-}" ;;
+  *) echo "audiohub-install list | run <диск> [пояс]" >&2; exit 2 ;;
+esac

@@ -366,19 +366,38 @@ def update(_):
     return {}
 
 
-def installer(_):
+INSTALL = "/usr/local/sbin/audiohub-install"
+
+
+def install_list(_):
     if not os.path.isdir("/run/live/medium"):
         raise Fail("Система уже установлена")
-    if active("audiohub-installer"):
-        return {}
-    scale = subprocess.run(["runuser", "-u", "kiosk", "--", "audiohub-scale"], capture_output=True, text=True).stdout.strip()
-    sh("systemd-run", "--collect", "--quiet", "--unit", "audiohub-installer", "--setenv=DISPLAY=:0",
-       "--setenv=QT_SCALE_FACTOR=" + (scale if re.fullmatch(r"[\d.]+", scale) else "1"),
-       "--setenv=QT_QPA_PLATFORM=xcb", "--setenv=HOME=/root", "--setenv=LANG=ru_RU.UTF-8", "/usr/bin/calamares")
+    return {"disks": json.loads(sh(INSTALL, "list", timeout=20))}
+
+
+def install_start(a):
+    disk = str(a.get("share", ""))
+    if not re.fullmatch(r"[a-z0-9]{2,20}", disk) or disk not in [d["name"] for d in install_list({})["disks"]]:
+        raise Fail("Этот диск выбрать нельзя")
+    if active_or_starting("audiohub-installer"):
+        raise Fail("Установка уже идёт")
+    write("/run/audiohub-install.json", '{"status": "busy", "step": "Подготовка", "pct": 0}')
+    sh("systemd-run", "--collect", "--quiet", "--unit", "audiohub-installer", INSTALL, "run", disk, text(a.get("kind"), "Часовой пояс", 60) or "Europe/Paris")
     return {}
 
 
-ACTIONS = {"installer": installer, "status": status, "output": output, "setup": setup, "service": service, "wifi_list": wifi_list, "wifi": wifi,
+def install_state(_):
+    try:
+        with open("/run/audiohub-install.json") as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        return {"status": "idle"}
+    if s.get("status") == "busy" and not active_or_starting("audiohub-installer"):
+        return {"status": "error", "error": "Установка прервалась"}
+    return s
+
+
+ACTIONS = {"install_list": install_list, "install_start": install_start, "install_state": install_state, "status": status, "output": output, "setup": setup, "service": service, "wifi_list": wifi_list, "wifi": wifi,
            "tailscale": tailscale, "nas": nas, "roon": roon, "roon_app": roon_app, "usb_eject": usb_eject, "disk_on": disk_on, "bt_scan": bt_scan, "bt_pair": bt_pair, "bt_state": bt_state,
            "bt_remove": bt_remove, "update": update,
            "reboot": lambda _: sh("systemctl", "reboot", "--no-block") and {} or {},

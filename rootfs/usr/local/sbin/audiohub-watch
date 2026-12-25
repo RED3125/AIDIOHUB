@@ -14,7 +14,7 @@ check audiohub-ytm http://127.0.0.1:4416/ping
 # Раз в сутки, ночью и в тишине, освежаем браузер на экране: за недели он набирает память.
 day=$(date +%F)
 if [ "$(date +%H)" = 04 ] && [ "$(cat "$D/day" 2>/dev/null)" != "$day" ] && ! grep -qs RUNNING /proc/asound/card*/pcm*/sub*/status \
-   && ! pgrep -u kiosk -f 'audacity|Roon\.exe|calamares|audiohub-google-login' >/dev/null; then
+   && ! pgrep -u kiosk -f 'audacity|Roon\.exe|audiohub-google-login' >/dev/null; then
   echo "$day" > "$D/day"
   pkill -u kiosk -o -x chromium
 fi

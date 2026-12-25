@@ -31,8 +31,6 @@ install -d /opt/engines/vinylflow/app/{incoming,output,config,temp_uploads}
 echo audiohub > /etc/hostname
 sed -i '/audiohub/d' /etc/hosts; echo "127.0.1.1 audiohub" >> /etc/hosts
 echo "ru_RU.UTF-8 UTF-8" >> /etc/locale.gen; echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen; locale-gen
-# В системе нет графического менеджера входа: экран запускает наша служба, поэтому этот шаг установщика не нужен.
-sed -i '/^ *- displaymanager *$/d' /etc/calamares/settings.conf
 rm -f /etc/network/interfaces.d/* ; : > /etc/machine-id
 systemctl disable raspotify shairport-sync smbd nmbd squeezelite tailscaled samba-ad-dc winbind 2>/dev/null || true
 systemctl mask squeezelite nmbd samba-ad-dc

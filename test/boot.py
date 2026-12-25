@@ -115,7 +115,7 @@ print("параметры:", cfg)
 sh("qemu-img", "create", "-f", "qcow2", W + "/disk.qcow2", "40G")
 v = VM("diag", "-kernel", f"{W}/m/live/{k}", "-initrd", f"{W}/m/live/{i}", "-append", cfg + " systemd.debug_shell=ttyS0",
        "-drive", f"if=none,id=u,format=raw,readonly=on,file={ISO}", "-device", "usb-storage,drive=u",
-       "-drive", f"if=virtio,format=qcow2,file={W}/disk.qcow2")
+       "-drive", f"if=none,id=d,format=qcow2,file={W}/disk.qcow2", "-device", "nvme,drive=d,serial=AH1")
 s = Serial(v); t0 = time.time()
 while time.time() - t0 < 240 and http_("GET", "/api/hello")[0] != 200:
     s.read(3)
@@ -147,7 +147,7 @@ try:
 except (KeyError, IndexError, ValueError, TypeError) as e:
     print("воспроизведение не проверено:", repr(e))
 for c in ("cat /etc/audiohub/audio.env", "systemctl is-active audiohub-output raspotify shairport-sync smbd", "journalctl -b -u audiohub-output -u raspotify -u shairport-sync -u smbd -n 40 --no-pager",
-          "journalctl -b -u 'audiohub-ctl@*' -n 20 --no-pager", "command -v whipper audacity calamares tailscale rsync xmessage wmctrl; python3 /usr/bin/whipper --version; runuser -u audiohub -- whipper drive list",
+          "journalctl -b -u 'audiohub-ctl@*' -n 20 --no-pager", "command -v whipper audacity tailscale rsync xmessage wmctrl; python3 /usr/bin/whipper --version; runuser -u audiohub -- whipper drive list",
           "ls /opt /opt/roon-on-wine; nft list ruleset | head -30; systemctl --failed --no-legend --plain"):
     print(f"--- {c}\n{s.run(c)}", flush=True)
 print("экран 4K:", s.run("DISPLAY=:0 runuser -u kiosk -- sh -c 'xrandr | head -4; audiohub-scale'; systemctl is-active audiohub-screen audiohub-novnc; journalctl -b -u audiohub-screen -u audiohub-novnc -n 12 --no-pager"))
@@ -163,6 +163,46 @@ key = next((x for x in key if re.fullmatch(r"[\w-]{43}", x)), "")
 lk = http_("GET", "/kiosk?k=" + key)[2].split(";")[0]
 v.shot("после настройки")
 print("audacity:", http_("POST", "/api/launch", {"app": "audacity"}, lk)); time.sleep(20); v.shot("audacity"); s.run("pkill audacity")
-print("установщик:", http_("POST", "/api/launch", {"app": "installer"}, lk)); time.sleep(25); v.shot("установщик")
-print(s.run("journalctl -b -u audiohub-installer -n 40 --no-pager; lsblk"))
-v.stop()
+
+print("== 4. Установка на диск NVMe", flush=True)
+if "есть" not in s.run("test -x /usr/local/sbin/audiohub-install && echo ес''ть"):
+    # образ старый, а установщик уже новый: подкладываем его, чтобы проверить до сборки
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rootfs")
+    sh("tar", "czf", W + "/up.tgz", "-C", root, "usr/local/sbin", "opt/audiohub")
+    web = subprocess.Popen([sys.executable, "-m", "http.server", "8199", "-d", W], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(s.run("curl -s http://10.0.2.2:8199/up.tgz | tar xz -C / --no-same-owner; chmod 755 /usr/local/sbin/*; apt-get -qq update; DEBIAN_FRONTEND=noninteractive apt-get -qqy install dosfstools fdisk parted grub-common grub2-common grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed shim-signed efibootmgr 2>&1 | tail -4; systemctl restart audiohub-web; sleep 8", 240))
+    lk = http_("GET", "/kiosk?k=" + next(x for x in s.run("cat /run/audiohub/kiosk.key; echo").split() if re.fullmatch(r"[\w-]{43}", x)))[2].split(";")[0]
+print("старое на диске:", s.run("printf 'label: gpt\\nsize=300MiB\\nsize=2GiB\\n' | sfdisk -q /dev/nvme0n1; udevadm settle; mkfs.ext4 -qF -L OLD /dev/nvme0n1p2; lsblk -f /dev/nvme0n1"))
+sysc = lambda a, **k: http_("POST", "/api/sys", {"action": a, **k}, lk)
+print("диски:", sysc("install_list")[:2]); print("чужой диск:", sysc("install_start", share="sda")[:2], "с телефона:", http_("POST", "/api/sys", {"action": "install_start", "share": "nvme0n1"}, ck)[:2])
+print("пуск:", sysc("install_start", share="nvme0n1", kind="Europe/Paris")[:2]); t0 = time.time(); st = {}; prev = ""
+while time.time() - t0 < 1500:
+    time.sleep(5)
+    try: st = json.loads(sysc("install_state")[1])
+    except ValueError: continue
+    if st.get("step") != prev: prev = st.get("step"); print(round(time.time() - t0), "с", st, flush=True)
+    if st.get("status") in ("ok", "error"): break
+print("итог установки:", st)
+print(s.run("journalctl -b -u audiohub-installer -n 70 --no-pager | cut -c1-220; lsblk -f /dev/nvme0n1", 60))
+if st.get("status") != "ok":
+    v.stop(); sys.exit("Установка не удалась")
+print(s.run("mount /dev/nvme0n1p3 /mnt && sed -i 's/consoleblank=0/consoleblank=0 systemd.debug_shell=ttyS0/' /mnt/boot/grub/grub.cfg && grep -m2 'linux.*root' /mnt/boot/grub/grub.cfg; cat /mnt/etc/fstab /mnt/etc/timezone; mount /dev/nvme0n1p2 /mnt/boot/efi; find /mnt/boot/efi -type f; du -shx /mnt; umount -R /mnt; sync", 60))
+v.stop(); ok = True
+for name, fw in (("instuefi", ("-drive", f"if=pflash,format=raw,readonly=on,file={code}", "-drive", f"if=pflash,format=raw,file={W}/vars2.fd")), ("instbios", ())):
+    print("== 5. Загрузка с диска:", name, flush=True); sh("cp", vars_, W + "/vars2.fd")
+    v = VM(name, *fw, "-drive", f"if=none,id=d,format=qcow2,file={W}/disk.qcow2", "-device", "nvme,drive=d,serial=AH1,bootindex=1"); s = Serial(v); t0 = time.time()
+    time.sleep(12); v.shot("загрузчик")
+    while time.time() - t0 < 240 and http_("GET", "/api/hello")[0] != 200:
+        s.read(3)
+    h = http_("GET", "/api/hello")[:2]; print("интерфейс:", h, round(time.time() - t0), "с")
+    time.sleep(70); s.run("stty cols 200; export PAGER=cat SYSTEMD_COLORS=0", 10)
+    print(s.run("findmnt -n /; ls -d /run/live 2>&1; systemctl --failed --no-legend --plain; systemctl is-active audiohub-web audiohub-engine audiohub-output audiohub-kiosk audiohub-ytm raspotify shairport-sync smbd nftables NetworkManager; cat /etc/audiohub/output; timedatectl | head -4; locale 2>/dev/null | head -2; swapon --show; dpkg -l 'live-*' | grep ^ii; ls -l /usr/sbin/update-initramfs; dpkg --audit; df -h /"))
+    r = http_("POST", "/api/login", {"password": "test-password-1"}); print("вход прежним паролем:", r[0]); c2 = r[2].split(";")[0]
+    print("музыка на месте:", http_("POST", "/api/ma", {"command": "music/tracks/library_items", "args": {"limit": 3}}, c2)[1][:160])
+    ok = ok and h[0] == 200 and '"live": false' in h[1] and r[0] == 200
+    v.shot("экран после установки")
+    if name == "instuefi":
+        print("ядро обновится:", s.run("update-initramfs -u 2>&1 | tail -2; update-grub 2>&1 | tail -2; echo код $?", 120))
+        print("Roon:", s.run("sleep 200; journalctl -b -u audiohub-roon-setup -n 25 --no-pager | cut -c1-200; ls -d /opt/RoonServer; systemctl is-active roonserver; command -v wine", 260)); v.shot("через 5 минут")
+    v.stop()
+sys.exit(0 if ok else "Установленная система не прошла проверку")

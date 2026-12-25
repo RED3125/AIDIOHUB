@@ -674,6 +674,8 @@ class H(BaseHTTPRequestHandler):
                 threading.Thread(target=self.later_audio, daemon=True).start()
             return self.out(200 if r.get("ok") else 502, r)
         if p == "/api/sys":
+            if b["action"] == "install_start" and not s["local"]:       # установка стирает диск, поэтому запускаем её только с самого экрана
+                return self.out(400, {"error": "Установка запускается на экране самого устройства"})
             r = ctl(str(b["action"]), **{k: v for k, v in b.items() if k in ("service", "on", "ssid", "password", "share", "user", "kind", "mac")})
             return self.out(200 if r.get("ok") else 502, r)
         if p == "/api/usb/copy":
@@ -715,11 +717,6 @@ class H(BaseHTTPRequestHandler):
             screen("picture " + b["mode"])
             return self.out(200, {"ok": True})
         if p == "/api/launch":
-            if b["app"] == "installer":
-                if not s["local"]:       # установка стирает диск, поэтому запускаем её только с самого экрана
-                    return self.out(400, {"error": "Установка запускается на экране самого устройства"})
-                r = ctl("installer")
-                return self.out(200 if r.get("ok") else 502, r)
             if b["app"] not in ("audacity", "roon"):
                 raise ValueError("app")
             screen("open " + b["app"])

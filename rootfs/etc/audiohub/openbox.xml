@@ -13,6 +13,5 @@
     <application class="audiohub-google*"><maximized>yes</maximized><focus>yes</focus></application>
     <application class="roon.exe*"><maximized>yes</maximized><focus>yes</focus></application>
     <application class="audacity*"><maximized>yes</maximized><focus>yes</focus></application>
-    <application class="calamares*"><maximized>yes</maximized><focus>yes</focus></application>
   </applications>
 </openbox_config>
