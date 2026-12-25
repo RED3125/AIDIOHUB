@@ -1,0 +1,17 @@
+[Unit]
+Description=AudioHub: установка Roon
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!/run/live/medium
+ConditionPathExists=!/var/lib/audiohub-roon-ready
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/audiohub-roon-setup
+Restart=on-failure
+RestartSec=120
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=multi-user.target

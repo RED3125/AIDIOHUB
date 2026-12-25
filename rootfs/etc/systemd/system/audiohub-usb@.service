@@ -1,0 +1,10 @@
+[Unit]
+Description=AudioHub: USB-диск %I
+BindsTo=dev-%i.device
+After=dev-%i.device local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/audiohub-usb attach %I
+ExecStop=/usr/local/sbin/audiohub-usb detach %I

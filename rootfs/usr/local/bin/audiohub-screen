@@ -1,0 +1,15 @@
+#!/bin/sh
+# Сеанс на экране устройства: оконный менеджер, браузер на весь экран, окна по командам AudioHub.
+xset s off -dpms
+xsetroot -solid '#0d0d0f'
+xhost +si:localuser:root >/dev/null      # нужно программе установки
+openbox --config-file /etc/audiohub/openbox.xml &
+unclutter --timeout 4 &
+while :; do audiohub-screen-agent; sleep 1; done &
+until [ -s /run/audiohub/kiosk.key ] && curl -fso /dev/null http://localhost/; do sleep 1; done
+while :; do
+  chromium --kiosk --no-first-run --no-default-browser-check --disable-translate --password-store=basic \
+    --disable-features=Translate,MediaRouter --overscroll-history-navigation=0 --noerrdialogs \
+    --user-data-dir="$HOME/.browser" "http://localhost/kiosk?k=$(cat /run/audiohub/kiosk.key)"
+  sleep 1
+done

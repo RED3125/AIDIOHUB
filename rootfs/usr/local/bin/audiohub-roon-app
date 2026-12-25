@@ -1,0 +1,19 @@
+#!/bin/bash
+# Приложение Roon для Windows через Wine, скрипт RoPieee/roon-on-wine. Первый запуск ставит его, это 10-20 минут.
+set -u
+cd "$HOME" || exit 1
+start=$HOME/start_my_roon_instance.sh
+exe=$(find "$HOME/my_roon_instance/drive_c/users" -path '*/Roon/Application/Roon.exe' 2>/dev/null | head -1)
+if [ ! -x "$start" ] || [ -z "$exe" ]; then
+  mkdir -p .local/share/applications .local/share/icons/hicolor/{16x16,32x32,48x48,256x256}/apps
+  rm -rf roon-on-wine; cp -r /opt/roon-on-wine roon-on-wine
+  # Окно «подождите», пока ставятся компоненты; установщик Roon появится поверх него.
+  xmessage -center -buttons "" "Устанавливаю Roon. Это 10-20 минут. Когда появится окно Roon, нажмите Install." & note=$!
+  (cd roon-on-wine && ./install.sh) > "$HOME/roon-install.log" 2>&1
+  kill "$note" 2>/dev/null
+  if [ ! -x "$start" ]; then
+    xmessage -center -timeout 30 "Не получилось установить Roon. Проверьте интернет и попробуйте ещё раз."
+    exit 1
+  fi
+fi
+exec "$start"

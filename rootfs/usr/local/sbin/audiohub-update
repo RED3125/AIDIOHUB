@@ -1,0 +1,35 @@
+#!/bin/bash
+# Обновляет систему и движок. Если новая версия движка не отвечает, возвращает прежнюю.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get -q update
+apt-get -qy -o Dpkg::Options::=--force-confold upgrade
+image=ghcr.io/music-assistant/server:latest
+dir=/opt/engines
+rm -rf "$dir/music.new"; mkdir -p "$dir/music.new"
+podman pull -q "$image"
+cid=$(podman create "$image")
+podman export "$cid" | tar -x --numeric-owner -C "$dir/music.new"
+podman inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | sed '/^$/d' > "$dir/music.env.new"
+touch "$dir/music.new/.dockerenv"
+podman rm "$cid" >/dev/null; podman rmi -f "$image" >/dev/null
+systemctl stop audiohub-engine
+rm -rf "$dir/music.old" /var/lib/audiohub-engine.old
+cp -a /var/lib/audiohub-engine /var/lib/audiohub-engine.old
+mv "$dir/music" "$dir/music.old"; mv "$dir/music.new" "$dir/music"
+cp "$dir/music.env" "$dir/music.env.old"; mv "$dir/music.env.new" "$dir/music.env"
+systemctl start audiohub-engine
+for _ in $(seq 60); do
+  sleep 3
+  if curl -fsS -m 3 http://127.0.0.1:8095/info >/dev/null 2>&1; then
+    rm -rf "$dir/music.old" "$dir/music.env.old" /var/lib/audiohub-engine.old
+    systemctl restart audiohub-web
+    exit 0
+  fi
+done
+echo "Новая версия движка не ответила, возвращаю прежнюю" >&2
+systemctl stop audiohub-engine
+rm -rf "$dir/music" /var/lib/audiohub-engine
+mv "$dir/music.old" "$dir/music"; mv "$dir/music.env.old" "$dir/music.env"; mv /var/lib/audiohub-engine.old /var/lib/audiohub-engine
+systemctl start audiohub-engine
+exit 1

@@ -1,0 +1,27 @@
+[Unit]
+Description=AudioHub: музыкальный движок (Music Assistant)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+RootDirectory=/opt/engines/music
+MountAPIVFS=yes
+BindPaths=/srv/music:/media:rbind /var/lib/audiohub-engine:/data
+BindReadOnlyPaths=/etc/resolv.conf /etc/hosts /etc/localtime
+StateDirectory=audiohub-engine
+StateDirectoryMode=0700
+EnvironmentFile=/opt/engines/music.env
+ExecStart=/usr/local/bin/entrypoint.sh --data-dir /data --cache-dir /data/.cache
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+RestrictSUIDSGID=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

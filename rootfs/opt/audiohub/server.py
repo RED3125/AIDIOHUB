@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+"""AudioHub: веб-сервер интерфейса. Только стандартная библиотека Python.
+
+Работает без прав root. Всё привилегированное делает audiohub-ctl через unix-сокет.
+"""
+import array, collections, glob, hashlib, hmac, http.client, json, math, os, re, secrets
+import signal, socket, subprocess, sys, threading, time, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+E = os.environ.get
+STATE = E("AUDIOHUB_STATE", "/var/lib/audiohub")
+WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+MUSIC = E("AUDIOHUB_MUSIC", "/srv/music")
+VINYL = E("AUDIOHUB_VINYL", "/srv/vinyl/incoming")
+RUN = E("AUDIOHUB_RUN", "/run/audiohub")
+CTL = E("AUDIOHUB_CTL", "/run/audiohub-ctl.sock")
+ETC = E("AUDIOHUB_ETC", "/etc/audiohub")
+PORT = int(E("AUDIOHUB_PORT", "80"))
+VF_PORT = int(E("AUDIOHUB_VF_PORT", "8090"))
+MA = ("127.0.0.1", int(E("AUDIOHUB_MA_PORT", "8095")))
+VF = ("127.0.0.1", 8000)
+CFG = os.path.join(STATE, "config.json")
+LOCK = threading.RLock()
+MA_OK = re.compile(r"^(players/(all|get|cmd/[a-z_]+)|player_queues/[a-z_]+|music/[a-z_/]+|"
+                   r"config/(providers|providers/(setup|remove|reload|reconfigure)|flows/(get|submit|abort))|"
+                   r"providers|providers/manifests)$")
+
+
+def load():
+    try:
+        with open(CFG) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def save(**kw):
+    with LOCK:
+        CONF.update(kw)
+        tmp = CFG + ".tmp"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(CONF, f)
+        os.replace(tmp, CFG)
+
+
+CONF = load()
+SESSIONS = {}          # sha256(token) -> {"exp": , "local": }
+FAILS = collections.deque(maxlen=50)
+SESSION_TTL = 30 * 86400
+
+
+def pw_hash(pw, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    return salt.hex() + ":" + hashlib.scrypt(pw.encode(), salt=salt, n=16384, r=8, p=1).hex()
+
+
+def pw_ok(pw):
+    stored = CONF.get("password")
+    if not stored:
+        return False
+    return hmac.compare_digest(stored, pw_hash(pw, bytes.fromhex(stored.split(":")[0])))
+
+
+def new_session(local=False):
+    tok = secrets.token_urlsafe(32)
+    with LOCK:
+        now = time.time()
+        for k in [k for k, v in SESSIONS.items() if v["exp"] < now]:
+            del SESSIONS[k]
+        SESSIONS[hashlib.sha256(tok.encode()).hexdigest()] = {"exp": now + SESSION_TTL, "local": local}
+    return tok
+
+
+def ctl(action, **args):
+    """Запрос к привилегированному помощнику."""
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(900)
+    try:
+        s.connect(CTL)
+        s.sendall(json.dumps({"action": action, **args}).encode() + b"\n")
+        s.shutdown(socket.SHUT_WR)
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+        return json.loads(data)
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": f"Системный помощник недоступен: {e}"}
+    finally:
+        s.close()
+
+
+# ---------- движок (Music Assistant) ----------
+class MAError(Exception):
+    pass
+
+
+def ma_http(method, path, body=None, token=None, timeout=60):
+    c = http.client.HTTPConnection(*MA, timeout=timeout)
+    h = {"Accept-Language": "ru"}
+    if body is not None:
+        h["Content-Type"] = "application/json"
+    if token:
+        h["Authorization"] = "Bearer " + token
+    try:
+        c.request(method, path, json.dumps(body) if body is not None else None, h)
+        r = c.getresponse()
+        return r.status, r.read(), r.getheader("Content-Type", "")
+    finally:
+        c.close()
+
+
+def ma(command, **args):
+    try:
+        st, data, _ = ma_http("POST", "/api", {"message_id": "1", "command": command, "args": args}, CONF.get("ma_token"))
+    except OSError:
+        raise MAError("Музыкальный движок ещё запускается")
+    if st == 401:
+        ma_login()
+        raise MAError("Повторное подключение к движку, попробуйте ещё раз")
+    if st != 200:
+        try:
+            d = json.loads(data)
+            msg = d.get("details") or d.get("error") or d.get("message")
+        except (ValueError, AttributeError):
+            msg = data.decode(errors="replace")[:200]
+        raise MAError(str(msg or f"Ошибка движка {st}"))
+    return json.loads(data) if data else None
+
+
+def ma_login():
+    st, data, _ = ma_http("POST", "/auth/login", {"provider_id": "builtin", "credentials": {
+        "username": "audiohub", "password": CONF.get("ma_password", "")}})
+    if st == 200:
+        tok = json.loads(data).get("token")
+        if tok:
+            save(ma_token=tok)
+            return True
+    return False
+
+
+def provision():
+    """Первый запуск движка: сразу занять учётную запись администратора, подключить выход и папку."""
+    while True:
+        try:
+            st, data, _ = ma_http("GET", "/info", timeout=5)
+            if st == 200 and json.loads(data).get("status") in (None, "running"):
+                break
+            if st == 200 and not CONF.get("ma_token"):
+                break          # окно настройки открыто: занимаем его сразу
+        except (OSError, ValueError):
+            pass
+        time.sleep(2)
+    if not CONF.get("ma_token"):
+        if not CONF.get("ma_password"):
+            save(ma_password=secrets.token_urlsafe(18))
+        st, data, _ = ma_http("POST", "/setup", {"username": "audiohub", "password": CONF["ma_password"],
+                                                 "display_name": "AudioHub", "device_name": "AudioHub"})
+        tok = json.loads(data).get("token") if st == 200 else None
+        if tok:
+            save(ma_token=tok)
+        elif not ma_login():
+            print("Не удалось войти в движок:", st, data[:200], file=sys.stderr)
+            return
+    for _ in range(60):
+        try:
+            have = {p["domain"] for p in ma("config/providers")}
+            if "squeezelite" not in have:
+                ma("config/providers/setup", provider_domain="squeezelite")
+            if "filesystem_local" not in have:
+                step = ma("config/providers/setup", provider_domain="filesystem_local")
+                step = ma("config/flows/submit", flow_id=step["flow_id"],
+                          values={"content_type": "music", "path": "/media"})
+                if step["type"] != "finish":
+                    raise MAError(json.dumps(step.get("errors"), ensure_ascii=False))
+            break
+        except (MAError, OSError, KeyError) as e:
+            print("Настройка движка:", e, file=sys.stderr)
+            time.sleep(5)
+    for _ in range(60):
+        try:
+            if apply_audio():
+                return
+        except (MAError, OSError) as e:
+            print("Настройка выхода:", e, file=sys.stderr)
+        time.sleep(5)
+
+
+def own_player():
+    ps = [p for p in ma("players/all") if p.get("provider") == "squeezelite"]
+    return next((p for p in ps if p.get("device_info", {}).get("identifiers", {}).get("ip_address") == "127.0.0.1"), None)
+
+
+def apply_audio():
+    """Бит-в-бит: нормализация всегда выключена, громкость фиксирована только по выбору владельца."""
+    p = own_player()
+    if not p:
+        return False
+    pid, fixed = p["player_id"], CONF.get("volume_mode") == "fixed"
+    ma("config/player_queues/save", queue_id=pid, values={"volume_normalization": "disabled"})
+    if fixed and p.get("volume_control") != "none":
+        ma("players/cmd/volume_set", player_id=pid, volume_level=100)
+        time.sleep(1)
+    ma("config/players/save", player_id=pid, values={
+        "volume_control": "none" if fixed else "native", "playback_quality": "lossless_uncompressed"})
+    if not fixed and p.get("volume_control") == "none":
+        time.sleep(1)
+        ma("players/cmd/volume_set", player_id=pid, volume_level=20)
+    return True
+
+
+# ---------- железо ----------
+def cards():
+    out = []
+    for d in sorted(glob.glob("/proc/asound/card[0-9]*")):
+        try:
+            n = int(d.rsplit("card", 1)[1])
+            cid = open(d + "/id").read().strip()
+            for kind in ("p", "c"):
+                for pcm in sorted(glob.glob(f"{d}/pcm*{kind}")):
+                    dev = int(re.search(r"pcm(\d+)", pcm)[1])
+                    info = dict(l.split(": ", 1) for l in open(pcm + "/info").read().splitlines() if ": " in l)
+                    usb = os.path.exists(d + "/usbid")
+                    out.append({"id": f"{cid},{dev}", "card": n, "input": kind == "c", "usb": usb,
+                                "name": info.get("name") or info.get("id") or cid,
+                                "card_name": info.get("id", cid)})
+        except (OSError, ValueError, TypeError):
+            continue
+    return out
+
+
+def dac_caps(card):
+    """Что умеет USB-ЦАП, по данным ядра."""
+    t = first(f"/proc/asound/card{card}/stream0").partition("Capture:")[0]
+    rates = [int(x) for line in re.findall(r"Rates: (.+)", t) for x in re.findall(r"\d+", line)]
+    bits = [int(x) for x in re.findall(r"Bits: (\d+)", t)]
+    if not rates:
+        return None
+    return {"rate": max(rates), "bits": max(bits, default=0), "dsd": "DSD" in t}
+
+
+def best_output(outs):
+    """Сначала USB-ЦАП, затем звуковая карта со входами (она обычно нужна для записи)."""
+    recorders = {c["card"] for c in cards() if c["input"]}
+    return next(iter(sorted((c for c in outs if c["usb"]), key=lambda c: c["card"] in recorders)), None)
+
+
+def new_dac():
+    """USB-ЦАП, который стоит предложить: выбранный выход пуст или сейчас не подключён."""
+    outs, cur = [c for c in cards() if not c["input"]], first(ETC + "/output")
+    if any(c["id"] == cur for c in outs):
+        return None
+    return best_output(outs)
+
+
+def dac_watch():
+    """Первый подключённый ЦАП выбираем сами, но только с тихим стартом. Замену всегда подтверждает человек."""
+    while True:
+        time.sleep(4)
+        try:
+            d = new_dac()
+            if d and CONF.get("password") and not first(ETC + "/output") and CONF.get("volume_mode") != "fixed":
+                if ctl("output", output=d["id"], volume="player", name=CONF.get("name", "AudioHub")).get("ok"):
+                    H.later_audio()
+        except (OSError, ValueError):
+            pass
+
+
+def hw_params():
+    """Что ЦАП получает прямо сейчас: читаем у ядра, а не у плеера."""
+    for f in glob.glob("/proc/asound/card*/pcm*p/sub*/hw_params"):
+        try:
+            t = open(f).read()
+        except OSError:
+            continue
+        if "rate:" in t:
+            d = dict(l.split(": ", 1) for l in t.splitlines() if ": " in l)
+            return {"rate": int(d["rate"].split()[0]), "format": d.get("format"), "channels": d.get("channels")}
+    return None
+
+
+def first(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def is_live():
+    return os.path.isdir("/run/live/medium") or E("AUDIOHUB_FAKE_LIVE") == "1"
+
+
+# ---------- оцифровка ----------
+class Job:
+    """Одна фоновая задача: рип CD или запись винила."""
+    def __init__(self):
+        self.proc, self.kind, self.log, self.code = None, None, collections.deque(maxlen=200), None
+        self.path, self.t0, self.rate, self.percent = None, 0, 96000, None
+
+    def busy(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, kind, cmds, path=None):
+        with LOCK:
+            if self.busy() or self.kind == "starting":
+                raise MAError("Уже идёт другая оцифровка")
+            self.log.clear()
+            self.code, self.path, self.t0, self.kind, self.percent = None, path, time.time(), kind, None
+            self.proc = self._spawn(cmds[0])
+        threading.Thread(target=self._follow, args=(cmds[1:],), daemon=True).start()
+
+    def _spawn(self, cmd):
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", start_new_session=True, cwd=STATE)
+
+    def _follow(self, rest):
+        while True:
+            for line in self.proc.stdout:
+                line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).strip()
+                pct = re.search(r"(\d+)%\s+\S+/s", line)
+                self.percent = int(pct[1]) if pct else self.percent
+                if line and "\r" not in line and not pct:
+                    self.log.append(line[:300])
+            self.code = self.proc.wait()
+            if self.code or not rest:
+                break
+            self.proc = self._spawn(rest.pop(0))
+        if self.kind in ("rip", "copy") and self.code == 0:
+            try:
+                ma("music/sync")
+            except (MAError, OSError):
+                pass
+
+    def stop(self):
+        if self.busy():
+            os.killpg(self.proc.pid, signal.SIGINT)
+
+    def level(self):
+        """Пиковый уровень последних ~0,2 с записи, dBFS. WAV S24_3LE, стерео."""
+        try:
+            # Длинную запись arecord делит на части по 2 ГБ: name-01.wav, name-02.wav
+            parts = sorted(glob.glob(glob.escape(self.path[:-4]) + "-[0-9][0-9].wav"))
+            path = parts[-1] if parts else self.path
+            size = os.path.getsize(path)
+            n = (self.rate // 5) * 6
+            with open(path, "rb") as f:
+                head = f.read(4096)
+                base = head.index(b"data", 12) + 8
+                start = max(base, size - n)
+                start -= (start - base) % 6
+                f.seek(start)
+                b = f.read(n)
+        except (OSError, TypeError, ValueError):
+            return None
+        out = []
+        for ch in (0, 3):
+            a = array.array("b", b[ch + 2::6])      # старшего байта хватает для индикатора пиков грубо
+            m = array.array("B", b[ch + 1::6])
+            k = min(len(a), len(m))
+            peak = max((abs(a[i] * 256 + m[i]) for i in range(0, k)), default=0)
+            out.append(round(20 * math.log10(peak / 32768), 1) if peak else -96.0)
+        return out
+
+    def state(self):
+        s = {"kind": self.kind, "busy": self.busy(), "code": self.code, "log": list(self.log)[-14:], "percent": self.percent,
+             "file": os.path.basename(self.path) if self.path else None,
+             "seconds": int(time.time() - self.t0) if self.busy() else None}
+        if self.kind == "vinyl" and self.busy():
+            s["level"] = self.level()
+        return s
+
+
+JOB = Job()
+CD = E("AUDIOHUB_CD", "/dev/sr0")
+
+
+def rip(action, release=""):
+    if not os.path.exists(CD):
+        raise MAError("Дисковод не найден")
+    if action == "calibrate":
+        return JOB.start("calibrate", [["whipper", "drive", "analyze", "-d", CD], ["whipper", "offset", "find", "-d", CD]])
+    try:
+        with open(os.path.join(STATE, ".config/whipper/whipper.conf")) as f:
+            ready = "read_offset" in f.read()
+    except OSError:
+        ready = False
+    # Первый диск: привод настраивается сам, затем сразу идёт копирование.
+    before = [] if ready else [["whipper", "drive", "analyze", "-d", CD], ["whipper", "offset", "find", "-d", CD]]
+    cmd = ["whipper", "cd", "-d", CD, "rip", "-O", MUSIC, "--cover-art", "complete",
+           "--disc-template", "%A/%d (%y)/%A - %d", "--track-template", "%A/%d (%y)/%t. %a - %n"]
+    if action == "unknown":
+        cmd.append("--unknown")
+    if release:
+        if not re.fullmatch(r"[0-9a-f-]{36}", release):
+            raise MAError("Неверный ID релиза MusicBrainz")
+        i = cmd.index("rip")
+        cmd[i + 1:i + 1] = ["--release-id", release]
+    JOB.start("rip", [*before, cmd])
+
+
+def record(dev, rate, name):
+    c = next((c for c in cards() if c["input"] and c["id"] == dev), None)
+    if not c:
+        raise MAError("Выберите вход")
+    if rate not in (44100, 48000, 96000, 192000):
+        raise MAError("Неверная частота")
+    name = re.sub(r"[^\w .()-]", "", name, flags=re.U).strip(" .")[:80] or "Винил"
+    path = os.path.join(VINYL, f"{name} {time.strftime('%Y-%m-%d %H-%M-%S')}.wav")
+    card, d = dev.split(",")
+    JOB.rate = rate
+    JOB.start("vinyl", [["arecord", "-q", "-D", f"plughw:CARD={card},DEV={d}", "-f", "S24_3LE",
+                         "-r", str(rate), "-c", "2", "-t", "wav", path]], path)
+
+
+def recordings():
+    r = [(os.path.getmtime(f), os.path.basename(f), os.path.getsize(f)) for f in glob.glob(VINYL + "/*.wav")]
+    return [{"name": n, "mb": round(s / 1e6)} for _, n, s in sorted(r, reverse=True)[:20]]
+
+
+# ---------- экран ----------
+def screen(line):
+    """Команда сеансу экрана. Без читателя открытие канала сразу даёт ошибку, а не зависает."""
+    try:
+        fd = os.open(os.path.join(RUN, "screen.fifo"), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        raise MAError("Экран не подключён или ещё запускается")
+    try:
+        os.write(fd, (line + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+# ---------- HTTP ----------
+def setup_code():
+    if not CONF.get("password"):
+        with LOCK:
+            if not CONF.get("setup_code"):
+                save(setup_code=f"{secrets.randbelow(10**6):06d}")
+        return CONF["setup_code"]
+
+
+# ---------- USB-диски ----------
+def usb_disks():
+    base, r = os.path.join(MUSIC, "USB"), []
+    for n in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        p = os.path.join(base, n)
+        if os.path.ismount(p):
+            v = os.statvfs(p)
+            r.append({"name": n, "gb": round((v.f_blocks - v.f_bfree) * v.f_frsize / 1e9, 1)})
+    return r
+
+
+def usb_copy(name):
+    """Копирует диск в медиатеку. Уже скопированное пропускает, поэтому после обрыва можно продолжить."""
+    disk = next((d for d in usb_disks() if d["name"] == name), None)
+    if not disk:
+        raise MAError("Диск не найден")
+    v = os.statvfs(MUSIC)
+    dst = os.path.join(MUSIC, "С диска " + name)
+    have = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(dst) for f in fs
+               if not os.path.islink(os.path.join(r, f))) / 1e9
+    if disk["gb"] - have + 2 > v.f_bavail * v.f_frsize / 1e9:
+        raise MAError(f"Не хватает места: на диске {disk['gb']} ГБ, свободно {v.f_bavail * v.f_frsize / 1e9:.0f} ГБ")
+    JOB.start("copy", [["rsync", "-rt", "--partial", "--safe-links", "--chmod=D755,F644", "--exclude=$RECYCLE.BIN",
+                        "--exclude=System Volume Information", "--exclude=.Trash*", "--exclude=.Spotlight-V100",
+                        "--exclude=.fseventsd", "--exclude=lost+found", "--info=progress2,name0", "--outbuf=L",
+                        os.path.join(MUSIC, "USB", name) + "/", dst + "/"]])
+
+
+def usb_watch():
+    """Новый диск: сразу просим движок прочитать музыку."""
+    seen = {d["name"] for d in usb_disks()}
+    while True:
+        time.sleep(5)
+        try:
+            now = {d["name"] for d in usb_disks()}
+            if now - seen:
+                ma("music/sync")
+            seen = now
+        except (MAError, OSError):
+            pass
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "AudioHub"
+    sys_version = ""
+    timeout = 60
+
+    def log_message(self, *a):
+        pass
+
+    def session(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "audiohub":
+                s = SESSIONS.get(hashlib.sha256(v.encode()).hexdigest())
+                if s and s["exp"] > time.time():
+                    return s
+        return None
+
+    def out(self, code, body=b"", ctype="application/json; charset=utf-8", **h):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        h.setdefault("Cache_Control", "no-store")
+        for k, v in h.items():
+            self.send_header(k.replace("_", "-"), v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def cookie(self, tok):
+        return f"audiohub={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}"
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        if u.path == "/kiosk":
+            k = urllib.parse.parse_qs(u.query).get("k", [""])[0]
+            real = first(os.path.join(RUN, "kiosk.key"))
+            if real and hmac.compare_digest(k, real):
+                return self.out(302, b"", Location="/", Set_Cookie=self.cookie(new_session(True)))
+            return self.out(403, {"error": "Нет доступа"})
+        if u.path in ("/", "/index.html"):
+            csp = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+                   "script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            return self.file("index.html", "text/html; charset=utf-8", Content_Security_Policy=csp)
+        if u.path in ("/app.js", "/app.css", "/icon.svg", "/manifest.json"):
+            t = {"js": "text/javascript", "css": "text/css", "svg": "image/svg+xml", "json": "application/manifest+json"}
+            return self.file(u.path[1:], t[u.path.rsplit(".", 1)[1]] + "; charset=utf-8")
+        s = self.session()
+        if u.path == "/api/hello":
+            first_run = not CONF.get("password")
+            return self.out(200, {"first_run": first_run, "auth": bool(s), "local": bool(s and s["local"]),
+                                  "code": setup_code() if first_run and s and s["local"] else None,
+                                  "live": is_live(), "name": CONF.get("name", "AudioHub")})
+        if not s or not CONF.get("password"):
+            return self.out(401, {"error": "Нужен вход"})
+        m = re.fullmatch(r"/img/([0-9a-f]{16,128})", u.path)
+        if m:
+            q = urllib.parse.parse_qs(u.query).get("s", ["512"])[0]
+            size = q if q in ("160", "512", "1024") else "512"
+            try:
+                st, data, ct = ma_http("GET", f"/imageproxy/{m[1]}?size={size}", token=CONF.get("ma_token"))
+            except OSError:
+                st = 502
+            if st != 200 or not ct.startswith("image/"):
+                return self.out(404, {"error": "Нет обложки"})
+            return self.out(200, data, ct, Cache_Control="private, max-age=604800",
+                            Content_Security_Policy="sandbox; default-src 'none'")
+        if u.path == "/api/state":
+            return self.out(200, self.state(s))
+        if u.path == "/api/job":
+            return self.out(200, {**JOB.state(), "recordings": recordings(),
+                                  "cd": os.path.exists(CD), "inputs": sorted((c for c in cards() if c["input"]), key=lambda c: not c["usb"])})
+        self.out(404, {"error": "Не найдено"})
+
+    do_HEAD = do_GET
+
+    def file(self, name, ctype, **h):
+        with open(os.path.join(WEB, name), "rb") as f:
+            self.out(200, f.read(), ctype, Cache_Control="no-cache", **h)
+
+    def state(self, s):
+        up = True
+        try:
+            p = own_player()
+        except (MAError, OSError):
+            p, up = None, False
+        sys_ = ctl("status")
+        return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(),
+                "local": s["local"], "volume_mode": CONF.get("volume_mode", "player"),
+                "outputs": [{**c, "caps": dac_caps(c["card"])} for c in cards() if not c["input"]], "new_dac": new_dac(), "output": first(ETC + "/output"),
+                "ma_password": CONF.get("ma_password"), "ma_port": MA[1], "vf_port": VF_PORT, "name": CONF.get("name", "AudioHub"),
+                "sys": sys_, "disks": usb_disks(), "job": {"kind": JOB.kind, "busy": JOB.busy()}, "version": first("/opt/audiohub/VERSION", "dev")}
+
+    def do_POST(self):
+        if self.headers.get("X-AudioHub") != "1":        # простая форма с чужого сайта такой заголовок не пошлёт
+            self.close_connection = True
+            return self.out(403, {"error": "Запрещено"})
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= n <= 200_000:
+                raise ValueError
+            b = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(b, dict):
+                raise ValueError
+        except ValueError:
+            self.close_connection = True
+            return self.out(400, {"error": "Неверный запрос"})
+        try:
+            self.route(b)
+        except MAError as e:
+            self.out(502, {"error": str(e)})
+        except (KeyError, TypeError, ValueError) as e:
+            self.out(400, {"error": f"Неверный запрос: {e}"})
+        except OSError as e:
+            self.out(502, {"error": f"Сбой: {e}"})
+
+    def limited(self):
+        now = time.time()
+        return sum(1 for t in FAILS if now - t < 300) >= 8
+
+    def route(self, b):
+        p, s = self.path, self.session()
+        if p == "/api/setup":
+            if CONF.get("password"):
+                return self.out(409, {"error": "Уже настроено"})
+            if self.limited():
+                return self.out(429, {"error": "Слишком много попыток, подождите 5 минут"})
+            if not hmac.compare_digest(str(b.get("code", "")).encode(), setup_code().encode()):
+                FAILS.append(time.time())
+                return self.out(403, {"error": "Неверный код с экрана устройства"})
+            pw = str(b["password"])
+            if not 8 <= len(pw) <= 128 or "\n" in pw:
+                return self.out(400, {"error": "Пароль: от 8 до 128 символов"})
+            mode = "fixed" if b.get("volume_mode") == "fixed" else "player"
+            name = re.sub(r"[^\w -]", "", str(b.get("name", "")), flags=re.U).strip()[:30] or "AudioHub"
+            save(password=pw_hash(pw), volume_mode=mode, name=name, setup_code=None)
+            outs = [c for c in cards() if not c["input"]]
+            best = best_output(outs) or next(
+                (c for c in outs if "HDMI" not in c["name"].upper()), None)
+            r = ctl("setup", password=pw, output=str(b.get("output") or (best or {}).get("id", "")), volume=mode, name=name)
+            threading.Thread(target=self.later_audio, daemon=True).start()
+            return self.out(200, {"ok": True, "warning": r.get("error")},
+                            Set_Cookie=self.cookie(new_session(bool(s and s["local"]))))
+        if p == "/api/login":
+            if self.limited():
+                return self.out(429, {"error": "Слишком много попыток, подождите 5 минут"})
+            if not pw_ok(str(b.get("password", ""))):
+                FAILS.append(time.time())
+                return self.out(403, {"error": "Неверный пароль"})
+            return self.out(200, {"ok": True}, Set_Cookie=self.cookie(new_session()))
+        if p == "/api/cards" and s and s["local"]:
+            return self.out(200, [c for c in cards() if not c["input"]])
+        if not s or not CONF.get("password"):
+            return self.out(401, {"error": "Нужен вход"})
+        if p == "/api/logout":
+            with LOCK:
+                SESSIONS.clear()
+            return self.out(200, {"ok": True}, Set_Cookie="audiohub=; Path=/; Max-Age=0")
+        if p == "/api/ma":
+            c = str(b["command"])
+            if not MA_OK.match(c):
+                return self.out(403, {"error": "Команда не разрешена"})
+            return self.out(200, {"result": ma(c, **(b.get("args") or {}))})
+        if p == "/api/audio":
+            mode = "fixed" if b.get("volume_mode") == "fixed" else "player"
+            r = ctl("output", output=str(b["output"]), volume=mode, name=CONF.get("name", "AudioHub"))
+            if r.get("ok"):
+                save(volume_mode=mode)
+                threading.Thread(target=self.later_audio, daemon=True).start()
+            return self.out(200 if r.get("ok") else 502, r)
+        if p == "/api/sys":
+            r = ctl(str(b["action"]), **{k: v for k, v in b.items() if k in ("service", "on", "ssid", "password", "share", "user", "kind")})
+            return self.out(200 if r.get("ok") else 502, r)
+        if p == "/api/usb/copy":
+            usb_copy(str(b["name"]))
+            return self.out(200, {"ok": True})
+        if p == "/api/rip":
+            rip(str(b.get("action", "rip")), str(b.get("release", "")).strip())
+            return self.out(200, {"ok": True})
+        if p == "/api/record":
+            record(str(b["input"]), int(b["rate"]), str(b.get("name", "")))
+            return self.out(200, {"ok": True})
+        if p == "/api/job/stop":
+            JOB.stop()
+            return self.out(200, {"ok": True})
+        if p == "/api/launch":
+            if not s["local"]:
+                return self.out(400, {"error": "Это окно открывается на экране самого устройства"})
+            if b["app"] == "installer":
+                r = ctl("installer")
+                return self.out(200 if r.get("ok") else 502, r)
+            if b["app"] not in ("audacity", "roon"):
+                raise ValueError("app")
+            screen("open " + b["app"])
+            return self.out(200, {"ok": True})
+        self.out(404, {"error": "Не найдено"})
+
+    @staticmethod
+    def later_audio():
+        for _ in range(20):
+            time.sleep(3)
+            try:
+                if apply_audio():
+                    return
+            except (MAError, OSError):
+                pass
+
+
+class VFProxy(H):
+    """VinylFlow не умеет авторизацию, поэтому наружу он виден только через этот прокси."""
+    def relay(self):
+        if not self.session() or not CONF.get("password"):
+            self.close_connection = True
+            return self.out(401, "Сначала войдите в AudioHub".encode(), "text/plain; charset=utf-8")
+        org = self.headers.get("Origin")
+        if org and urllib.parse.urlsplit(org).netloc != self.headers.get("Host"):
+            self.close_connection = True
+            return self.out(403, {"error": "Чужой источник"})
+        self.close_connection = True
+        try:
+            up = socket.create_connection(VF, timeout=10)
+        except OSError:
+            return self.out(502, "VinylFlow ещё запускается".encode(), "text/plain; charset=utf-8")
+        ws = self.headers.get("Upgrade", "").lower() == "websocket"
+        head = [f"{self.command} {self.path} HTTP/1.1", "Host: localhost:8000"]
+        for k, v in self.headers.items():
+            if k.lower() not in ("host", "origin", "cookie", "connection", "referer"):
+                head.append(f"{k}: {v}")
+        if org:
+            head.append("Origin: http://localhost:8000")
+        head.append("Connection: " + ("Upgrade" if ws else "close"))
+        up.settimeout(None if ws else 900)
+        self.connection.settimeout(None if ws else 900)
+        up.sendall(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
+
+        def pump():
+            try:
+                if ws:
+                    while d := self.rfile.read1(65536):
+                        up.sendall(d)
+                else:
+                    left = int(self.headers.get("Content-Length") or 0)
+                    while left > 0 and (d := self.rfile.read(min(65536, left))):
+                        up.sendall(d)
+                        left -= len(d)
+            except (OSError, ValueError):
+                pass
+            if ws:
+                try:
+                    up.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+        threading.Thread(target=pump, daemon=True).start()
+        try:
+            while d := up.recv(65536):
+                self.wfile.write(d)
+        except OSError:
+            pass
+        finally:
+            up.close()
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = relay
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+    address_family = socket.AF_INET6 if os.path.exists("/proc/net/if_inet6") else socket.AF_INET
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+    def handle_error(self, *a):
+        pass
+
+
+def main():
+    os.umask(0o027)
+    os.makedirs(STATE, exist_ok=True)
+    if not E("AUDIOHUB_FAKE_LIVE"):
+        with open(os.path.join(RUN, "kiosk.key"), "w") as f:
+            f.write(secrets.token_urlsafe(32))
+    code = setup_code()
+    if code:
+        try:
+            with open(os.path.join(RUN, "setup-code"), "w") as f:
+                f.write(code)
+        except OSError:
+            pass
+    threading.Thread(target=provision, daemon=True).start()
+    threading.Thread(target=usb_watch, daemon=True).start()
+    threading.Thread(target=dac_watch, daemon=True).start()
+    threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
+    Server(("", PORT), H).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

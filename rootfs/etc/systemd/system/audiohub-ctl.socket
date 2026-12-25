@@ -1,0 +1,13 @@
+[Unit]
+Description=AudioHub: сокет системного помощника
+
+[Socket]
+ListenStream=/run/audiohub-ctl.sock
+SocketUser=root
+SocketGroup=audiohub
+SocketMode=0660
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target

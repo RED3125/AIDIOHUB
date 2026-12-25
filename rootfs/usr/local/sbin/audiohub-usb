@@ -1,0 +1,70 @@
+#!/usr/bin/python3 -I
+"""Подключает USB-диски с музыкой в /srv/music/USB. Только чтение: содержимое диска не меняется."""
+import os, re, subprocess, sys
+
+BASE = os.environ.get("AUDIOHUB_USB", "/srv/music/USB")
+OWNED = "ro,nosuid,nodev,noexec,uid=audiohub,gid=audiohub,umask=022"
+OPTS = {"vfat": OWNED + ",utf8", "exfat": OWNED, "ntfs": OWNED, "hfsplus": "ro,nosuid,nodev,noexec",
+        **{f: "ro,nosuid,nodev,noexec,noload" for f in ("ext3", "ext4")},
+        **{f: "ro,nosuid,nodev,noexec" for f in ("ext2", "btrfs")}, "xfs": "ro,nosuid,nodev,noexec,norecovery"}
+
+
+def out(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+
+
+def disk_of(dev):
+    """Физические диски под устройством, включая LVM и шифрование."""
+    rows = out("lsblk", "-nrso", "NAME,TYPE", dev).splitlines()
+    return {r.split()[0] for r in rows if r.endswith(" disk")}
+
+
+def system_disks():
+    found = set()
+    for path in ("/", "/boot", "/boot/efi", "/run/live/medium"):
+        src = out("findmnt", "-nro", "SOURCE", "--mountpoint", path)
+        if src.startswith("/dev/"):
+            found |= disk_of(src.split("[")[0])
+    return found
+
+
+def mounts_under(dev):
+    rows = out("findmnt", "-nro", "TARGET", "--source", dev).splitlines()
+    return [r.replace("\\x20", " ") for r in rows]
+
+
+def attach(name):
+    dev = "/dev/" + name
+    if disk_of(dev) & system_disks() or mounts_under(dev):
+        return                                   # системный диск, флешка с AudioHub или уже подключён
+    # Читаем сам диск, а не базу udev: метка нужна в исходном виде.
+    info = dict(l.split("=", 1) for l in out("blkid", "-p", "-o", "export", "-s", "TYPE", "-s", "LABEL", "-s", "UUID", dev).splitlines() if "=" in l)
+    fs = info.get("TYPE")
+    if fs not in OPTS or info.get("LABEL", "").upper() in ("EFI", "SYSTEM RESERVED", "RECOVERY"):
+        return
+    label = re.sub(r"[^\w .()-]", "_", info.get("LABEL", ""), flags=re.U).strip(" .")[:40] or "Диск " + info.get("UUID", name)[:8]
+    target, n = os.path.join(BASE, label), 2
+    while os.path.ismount(target):
+        target, n = os.path.join(BASE, f"{label} {n}"), n + 1
+    os.makedirs(target, exist_ok=True)
+    r = subprocess.run(["mount", "-t", fs, "-o", OPTS[fs], dev, target], capture_output=True, text=True)
+    if r.returncode:
+        os.rmdir(target)
+        sys.exit(f"Не удалось подключить {dev} ({fs}): {r.stderr.strip()}")
+
+
+def detach(name):
+    for target in mounts_under("/dev/" + name):
+        if target.startswith(BASE + "/"):
+            subprocess.run(["umount", target], stderr=subprocess.DEVNULL).returncode and subprocess.run(["umount", "-l", target])
+            try:
+                os.rmdir(target)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    action, name = sys.argv[1:3]
+    if not re.fullmatch(r"[a-z]+[a-z0-9]*", name):
+        sys.exit("Неверное имя устройства")
+    {"attach": attach, "detach": detach}[action](name)

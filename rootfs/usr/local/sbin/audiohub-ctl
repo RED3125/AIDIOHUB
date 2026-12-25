@@ -1,0 +1,310 @@
+#!/usr/bin/python3 -I
+"""Привилегированный помощник AudioHub. Запускается systemd на каждое подключение к сокету.
+
+Принимает одну строку JSON и выполняет только действия из таблицы ACTIONS.
+Все значения проверяются здесь, оболочка не используется нигде.
+"""
+import json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, time, urllib.request
+
+ETC = "/etc/audiohub"
+UNITS = {"spotify": ["raspotify"], "airplay": ["shairport-sync"], "samba": ["smbd"],
+         "roonbridge": ["roonbridge"], "roonserver": ["roonserver"]}
+
+
+class Fail(Exception):
+    pass
+
+
+def sh(*cmd, check=True, inp=None, timeout=120):
+    r = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode:
+        raise Fail((r.stderr or r.stdout).strip()[-300:] or f"{cmd[0]}: код {r.returncode}")
+    return r.stdout.strip()
+
+
+def write(path, text, mode=0o644):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), mode)
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def text(v, what, limit=128):
+    v = str(v or "")
+    if len(v) > limit or any(ord(c) < 32 or ord(c) == 127 for c in v):
+        raise Fail(f"{what}: недопустимые символы")
+    return v
+
+
+def active(u):
+    return subprocess.run(["systemctl", "is-active", "-q", u]).returncode == 0
+
+
+def active_or_starting(u):
+    r = subprocess.run(["systemctl", "show", "-P", "ActiveState", u], capture_output=True, text=True).stdout.strip()
+    return r in ("active", "activating", "reloading")
+
+
+def tailscale_state():
+    try:
+        d = json.loads(sh("tailscale", "status", "--json", check=False, timeout=5) or "{}")
+        return {"running": d.get("BackendState") == "Running",
+                "name": (d.get("Self") or {}).get("DNSName", "").rstrip("."), "url": d.get("AuthURL") or None}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"running": False}
+
+
+def status(_):
+    ips = []
+    try:
+        for i in json.loads(sh("ip", "-j", "-4", "addr", "show", "scope", "global")):
+            if not i["ifname"].startswith(("tailscale", "docker", "podman", "veth")):
+                ips += [a["local"] for a in i["addr_info"]]
+    except (Fail, OSError, ValueError):
+        pass
+    nas = ""
+    try:
+        nas = open(ETC + "/nas.share").read().strip()
+    except OSError:
+        pass
+    return {"arch": platform.machine(), "ips": ips, "tailscale": tailscale_state(), "nas": nas,
+            "roon": {"bridge": os.path.isdir("/opt/RoonBridge"), "server": os.path.isdir("/opt/RoonServer"),
+                     "app": os.path.exists("/usr/bin/wine"), "installing": active_or_starting("audiohub-roon-setup")},
+            "services": {k: active(v[0]) for k, v in UNITS.items()}}
+
+
+def q(s):
+    return '"' + s.replace("\\", "").replace('"', "") + '"'
+
+
+def multichannel(card):
+    """Число каналов, если карта не принимает стерео напрямую (например, Behringer UMC204HD: только 4)."""
+    try:
+        t = open(f"/proc/asound/{card}/stream0").read().partition("Capture:")[0]
+    except OSError:
+        return 0
+    ch = {int(x) for x in re.findall(r"Channels: (\d+)", t)}
+    return min(ch) if ch and 2 not in ch and min(ch) > 2 else 0
+
+
+def stereo_route(hw, channels):
+    """Стерео на все пары выходов один к одному: частота и биты не меняются."""
+    table = "; ".join(f"ttable.{i % 2}.{i} 1" for i in range(channels - channels % 2))
+    return (f'pcm.audiohub_out {{ type route; slave {{ pcm "{hw}"; channels {channels} }}; {table} }}\n'
+            f'pcm.audiohub_plug {{ type plug; slave.pcm "audiohub_out" }}\n')
+
+
+def output(a):
+    out = text(a.get("output"), "Выход", 40)
+    if out and not re.fullmatch(r"[A-Za-z0-9_-]{1,15},\d{1,2}", out):
+        raise Fail("Неизвестный аудиовыход")
+    fixed = a.get("volume") == "fixed"
+    name = re.sub(r"[^\w -]", "", text(a.get("name"), "Название", 40)) or "AudioHub"
+    write(ETC + "/output", out + "\n")
+    card, _, dev = out.partition(",")
+    hw = f"hw:CARD={card},DEV={dev}" if out else ""
+    plug = f"plughw:CARD={card},DEV={dev}" if out else "null"
+    channels = multichannel(card) if out else 0
+    write("/etc/asound.conf", stereo_route(hw, channels) if channels else "")
+    if channels:
+        hw, plug = "audiohub_out", "audiohub_plug"
+    write(ETC + "/audio.env", f'AUDIOHUB_ALSA={hw}\nAUDIOHUB_NAME={q(name)}\n')
+    # Без нормализации и без программной громкости, если выбран режим «бит-в-бит».
+    write("/etc/raspotify/conf", "\n".join([
+        f"LIBRESPOT_NAME={q(name)}", "LIBRESPOT_BACKEND=alsa", f"LIBRESPOT_DEVICE={plug}", "LIBRESPOT_BITRATE=320",
+        "LIBRESPOT_FORMAT=S32", "LIBRESPOT_DISABLE_AUDIO_CACHE=", "LIBRESPOT_DISABLE_CREDENTIAL_CACHE=", "LIBRESPOT_QUIET=",
+        *(["LIBRESPOT_VOLUME_CTRL=fixed", "LIBRESPOT_INITIAL_VOLUME=100"] if fixed else ["LIBRESPOT_INITIAL_VOLUME=20"])]) + "\n", 0o600)
+    write("/etc/shairport-sync.conf",
+          f'general = {{ name = {q(name)}; ignore_volume_control = "{"yes" if fixed else "no"}"; }};\n'
+          f'alsa = {{ output_device = {q(plug)}; }};\n')
+    if out:      # аппаратный регулятор ЦАП, если есть: полный уровень только в фиксированном режиме
+        for ctl_ in ("Master", "PCM", "Digital"):
+            subprocess.run(["amixer", "-q", "-D", f"hw:{card}", "sset", ctl_, "100%", "unmute"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["alsactl", "store"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sh("systemctl", "restart", "--no-block", "audiohub-output")
+    for u in ("raspotify", "shairport-sync"):
+        if active(u):
+            sh("systemctl", "restart", "--no-block", u)
+    return {}
+
+
+def setup(a):
+    pw = text(a.get("password"), "Пароль")
+    if len(pw) < 8:
+        raise Fail("Пароль короче 8 символов")
+    output(a)
+    sh("smbpasswd", "-s", "-a", "audiohub", inp=f"{pw}\n{pw}\n")
+    for u in ("raspotify", "shairport-sync", "smbd"):       # всё включено сразу, отключить можно в «Устройстве»
+        sh("systemctl", "enable", "--now", "--no-block", u, check=False)
+    return {}
+
+
+def service(a):
+    units = UNITS.get(a.get("service"))
+    if not units:
+        raise Fail("Неизвестная служба")
+    for u in units:
+        sh("systemctl", "enable" if a.get("on") is True else "disable", "--now", u)
+    return {}
+
+
+def wifi_list(_):
+    nets = sh("nmcli", "-t", "-e", "no", "-f", "SSID", "dev", "wifi", "list", "--rescan", "yes")
+    return {"networks": list(dict.fromkeys(n for n in nets.splitlines() if n))}
+
+
+def wifi(a):
+    ssid, pw = text(a.get("ssid"), "Сеть", 32), text(a.get("password"), "Пароль", 64)
+    if not ssid or ssid.startswith("-"):
+        raise Fail("Выберите сеть")
+    # Пароль передаётся через stdin, чтобы его не было видно в списке процессов.
+    sh("nmcli", "--ask", "dev", "wifi", "connect", ssid, inp=pw + "\n") if pw else sh("nmcli", "dev", "wifi", "connect", ssid)
+    return {}
+
+
+def tailscale(a):
+    if a.get("on") is not True:
+        sh("tailscale", "down")
+        return {}
+    sh("systemctl", "enable", "--now", "tailscaled")
+    if not tailscale_state()["running"]:
+        subprocess.Popen(["systemd-run", "--collect", "--quiet", "--unit", f"audiohub-ts-{int(time.time())}",
+                          "/usr/bin/tailscale", "up"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(40):
+            time.sleep(0.5)
+            t = tailscale_state()
+            if t["running"]:
+                return {}
+            if t.get("url"):
+                return {"url": t["url"]}
+        raise Fail("Tailscale не ответил, проверьте интернет")
+    return {}
+
+
+def nas(a):
+    share, user, pw = text(a.get("share"), "Папка", 200), text(a.get("user"), "Имя"), text(a.get("password"), "Пароль")
+    if not re.fullmatch(r"//[A-Za-z0-9._-]+(/[\w .$()-]+)+", share):
+        raise Fail("Адрес должен выглядеть так: //192.168.1.10/Music")
+    write(ETC + "/nas.cred", f"username={user}\npassword={pw}\n" if user else "username=guest\npassword=\n", 0o600)
+    # В юнитах systemd знак % особый, поэтому удваиваем (в имени папки он и так запрещён).
+    write("/etc/systemd/system/srv-music-NAS.mount",
+          f"[Unit]\nDescription=NAS\nWants=network-online.target\nAfter=network-online.target\nBefore=audiohub-engine.service\n"
+          f"[Mount]\nWhat={share}\nWhere=/srv/music/NAS\nType=cifs\nOptions=ro,nosuid,nodev,noexec,credentials={ETC}/nas.cred,"
+          f"iocharset=utf8,uid=audiohub,gid=audiohub,soft,_netdev\nTimeoutSec=20\n[Install]\nWantedBy=multi-user.target\n")
+    os.makedirs("/srv/music/NAS", exist_ok=True)
+    sh("systemctl", "daemon-reload")
+    sh("systemctl", "enable", "srv-music-NAS.mount")
+    sh("systemctl", "restart", "srv-music-NAS.mount")
+    write(ETC + "/nas.share", share + "\n")
+    sh("systemctl", "restart", "--no-block", "audiohub-engine")
+    return {}
+
+
+def roon(a):
+    kind = {"bridge": "RoonBridge", "server": "RoonServer"}.get(a.get("kind"))
+    arch = {"x86_64": "x64", "aarch64": "armv8"}.get(platform.machine())
+    if not kind or not arch or (kind == "RoonServer" and arch != "x64"):
+        raise Fail("Roon не поддерживает эту архитектуру")
+    if shutil.disk_usage("/opt").free < 2 * 2**30:
+        raise Fail("Мало места: нужно не меньше 2 ГБ")
+    with tempfile.TemporaryDirectory(dir="/opt") as d:
+        f = d + "/r.tar.bz2"
+        for base in ("https://download.roonlabs.net/builds/", "https://download.roonlabs.com/builds/"):
+            try:
+                with urllib.request.urlopen(f"{base}{kind}_linux{arch}.tar.bz2", timeout=60) as r, open(f, "wb") as o:
+                    if not r.url.startswith("https://"):
+                        raise Fail("Небезопасное перенаправление")
+                    shutil.copyfileobj(r, o)
+                break
+            except OSError:
+                continue
+        else:
+            raise Fail("Не удалось скачать Roon с сайта Roon Labs")
+        with tarfile.open(f) as t:
+            t.extractall(d, filter="tar")
+        if not os.path.isfile(f"{d}/{kind}/start.sh"):
+            raise Fail("Неожиданное содержимое архива Roon")
+        subprocess.run(["systemctl", "stop", kind.lower()], stderr=subprocess.DEVNULL)
+        shutil.rmtree("/opt/" + kind, ignore_errors=True)
+        shutil.move(f"{d}/{kind}", "/opt/" + kind)
+    sh("chown", "-R", "roon:roon", "/opt/" + kind)
+    write(f"/etc/systemd/system/{kind.lower()}.service",
+          f"[Unit]\nDescription={kind}\nWants=network-online.target\nAfter=network-online.target sound.target\n[Service]\nUser=roon\n"
+          f"SupplementaryGroups=audio\nEnvironment=ROON_DATAROOT=/var/roon\nEnvironment=ROON_ID_DIR=/var/roon\nStateDirectory=roon\n"
+          f"ExecStart=/opt/{kind}/start.sh\nRestart=on-abort\nLimitRTPRIO=95\nLimitMEMLOCK=infinity\nLimitNOFILE=8192\n"
+          f"[Install]\nWantedBy=multi-user.target\n")
+    sh("install", "-d", "-o", "roon", "-g", "roon", "/var/roon")
+    sh("systemctl", "daemon-reload")
+    sh("systemctl", "enable", "--now", kind.lower())
+    return {}
+
+
+def roon_app(_):
+    """Wine из Debian 13 (ветка 10) для приложения Roon. Нужны и 32-битные части: без них не ставится .NET."""
+    if platform.machine() != "x86_64":
+        raise Fail("Приложение Roon работает только на x86_64")
+    if os.path.isdir("/run/live/medium"):
+        raise Fail("Приложение Roon доступно после установки на диск")
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    sh("dpkg", "--add-architecture", "i386")
+    for cmd in (["update"], ["-y", "--no-install-recommends", "install", "wine", "wine64", "wine32:i386", "cabextract", "unzip", "wget", "x11-utils"]):
+        r = subprocess.run(["apt-get", "-q", "-o", "DPkg::Lock::Timeout=300", *cmd], env=env, capture_output=True, text=True, timeout=1800)
+        if r.returncode:
+            raise Fail("Не удалось поставить Wine: " + r.stderr.strip()[-200:])
+    return {}
+
+
+def usb_eject(a):
+    name = text(a.get("share"), "Диск", 60)
+    target = "/srv/music/USB/" + name
+    if not name or "/" in name or name.startswith(".") or not os.path.ismount(target):
+        raise Fail("Диск не найден")
+    dev = os.path.basename(os.path.realpath(sh("findmnt", "-nro", "SOURCE", "--mountpoint", target)))
+    sh("systemctl", "stop", f"audiohub-usb@{dev}.service")
+    if os.path.ismount(target):
+        raise Fail("Диск ещё занят")
+    return {}
+
+
+def update(_):
+    if os.path.isdir("/run/live/medium"):
+        raise Fail("Обновление работает после установки на диск")
+    sh("systemctl", "start", "--no-block", "audiohub-update")
+    return {}
+
+
+def installer(_):
+    if not os.path.isdir("/run/live/medium"):
+        raise Fail("Система уже установлена")
+    if active("audiohub-installer"):
+        return {}
+    sh("systemd-run", "--collect", "--quiet", "--unit", "audiohub-installer", "--setenv=DISPLAY=:0",
+       "--setenv=QT_QPA_PLATFORM=xcb", "--setenv=HOME=/root", "--setenv=LANG=ru_RU.UTF-8", "/usr/bin/calamares")
+    return {}
+
+
+ACTIONS = {"installer": installer, "status": status, "output": output, "setup": setup, "service": service, "wifi_list": wifi_list, "wifi": wifi,
+           "tailscale": tailscale, "nas": nas, "roon": roon, "roon_app": roon_app, "usb_eject": usb_eject, "update": update,
+           "reboot": lambda _: sh("systemctl", "reboot", "--no-block") and {} or {},
+           "poweroff": lambda _: sh("systemctl", "poweroff", "--no-block") and {} or {}}
+
+
+def main():
+    try:
+        a = json.loads(sys.stdin.readline(65536))
+        fn = ACTIONS.get(a.get("action"))
+        if not fn:
+            raise Fail("Неизвестное действие")
+        r = {"ok": True, **fn(a)}
+    except Fail as e:
+        r = {"ok": False, "error": str(e)}
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as e:
+        r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    print(json.dumps(r, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

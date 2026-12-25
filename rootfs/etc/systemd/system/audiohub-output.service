@@ -1,0 +1,25 @@
+[Unit]
+Description=AudioHub: вывод на ЦАП (squeezelite)
+After=sound.target audiohub-engine.service
+StartLimitIntervalSec=0
+
+[Service]
+User=audiohub
+Group=audio
+EnvironmentFile=/etc/audiohub/audio.env
+# Пока выход не выбран, служба просто не запускается.
+ExecCondition=/usr/bin/grep -q ^AUDIOHUB_ALSA=. /etc/audiohub/audio.env
+# hw: напрямую в ЦАП без микшера; -C 2 освобождает ЦАП для Roon, AirPlay и Spotify через 2 с тишины.
+ExecStart=/usr/bin/squeezelite -n ${AUDIOHUB_NAME} -o ${AUDIOHUB_ALSA} -s 127.0.0.1 -C 2
+Restart=always
+RestartSec=5
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+Nice=-10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

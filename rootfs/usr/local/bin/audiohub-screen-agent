@@ -1,0 +1,28 @@
+#!/usr/bin/python3 -I
+"""Открывает Audacity и Roon на экране устройства. Команды читает из канала AudioHub.
+
+Работает от пользователя kiosk. Список приложений закрытый.
+"""
+import subprocess, sys
+
+FIFO = sys.argv[1] if len(sys.argv) > 1 else "/run/audiohub/screen.fifo"
+APPS = {"audacity": ["audacity"], "roon": ["audiohub-roon-app"]}
+running = {}
+
+
+def handle(line):
+    cmd, _, arg = line.partition(" ")
+    if cmd == "open" and arg in APPS:
+        if arg in running and running[arg].poll() is None:      # уже открыто: выводим вперёд, а не запускаем заново
+            subprocess.run(["wmctrl", "-x", "-R", {"roon": "roon.exe"}.get(arg, arg)], stderr=subprocess.DEVNULL)
+            return
+        running[arg] = subprocess.Popen(APPS[arg], stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+while True:
+    with open(FIFO, encoding="utf-8", errors="replace") as f:      # новый круг, когда веб-сервер закрыл канал
+        for line in f:
+            try:
+                handle(line.rstrip("\n"))
+            except (OSError, subprocess.SubprocessError) as e:
+                print("Команда экрана:", e, file=sys.stderr, flush=True)

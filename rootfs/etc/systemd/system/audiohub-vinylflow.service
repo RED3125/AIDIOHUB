@@ -1,0 +1,26 @@
+[Unit]
+Description=AudioHub: VinylFlow
+After=network.target
+
+[Service]
+DynamicUser=no
+User=audiohub
+Group=audiohub
+RootDirectory=/opt/engines/vinylflow
+MountAPIVFS=yes
+WorkingDirectory=/app
+BindPaths=/srv/music:/app/output /var/lib/audiohub-vinyl/config:/app/config /var/lib/audiohub-vinyl/temp:/app/temp_uploads
+BindReadOnlyPaths=/srv/vinyl/incoming:/app/incoming /etc/resolv.conf /etc/hosts
+StateDirectory=audiohub-vinyl/config audiohub-vinyl/temp
+EnvironmentFile=/opt/engines/vinylflow.env
+Environment=VINYLFLOW_IMPORT_DIR=/app/incoming DEFAULT_OUTPUT_DIR=/app/output HOME=/app/temp_uploads PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/local/bin/python -m uvicorn backend.api:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,40 @@
+#!/bin/bash
+# Выполняется внутри образа при сборке.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+addgroup --system audiohub; adduser --system --home /var/lib/audiohub --no-create-home --ingroup audiohub audiohub
+adduser --system --home /var/lib/kiosk --group --shell /bin/sh kiosk
+adduser --system --home /var/roon --group roon
+for g in audio video input render; do adduser kiosk "$g"; done
+adduser roon audio; adduser audiohub audio; adduser audiohub cdrom
+passwd -l root
+
+curl -fsSL https://dtcooper.github.io/raspotify/key.asc -o /usr/share/keyrings/raspotify_key.asc
+echo "deb [signed-by=/usr/share/keyrings/raspotify_key.asc] https://dtcooper.github.io/raspotify raspotify main" > /etc/apt/sources.list.d/raspotify.list
+curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian trixie main" > /etc/apt/sources.list.d/tailscale.list
+chmod 644 /usr/share/keyrings/*
+
+install -d -m 775 -o audiohub -g audiohub /srv/music /srv/vinyl /srv/vinyl/incoming
+install -d -m 755 /srv/music/USB
+for e in music vinylflow; do
+  install -d "/opt/engines/$e"
+  tar -x --numeric-owner -f "/opt/engines/$e.tar" -C "/opt/engines/$e"
+  rm "/opt/engines/$e.tar"; touch "/opt/engines/$e/.dockerenv"
+  # Точки монтирования и файлы, которые подставляет systemd
+  install -d "/opt/engines/$e"/{proc,sys,dev,run,tmp,media,data}
+  for f in resolv.conf hosts localtime; do rm -f "/opt/engines/$e/etc/$f"; touch "/opt/engines/$e/etc/$f"; done
+done
+install -d /opt/engines/vinylflow/app/{incoming,output,config,temp_uploads}
+
+echo audiohub > /etc/hostname
+sed -i '/audiohub/d' /etc/hosts; echo "127.0.1.1 audiohub" >> /etc/hosts
+echo "ru_RU.UTF-8 UTF-8" >> /etc/locale.gen; echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen; locale-gen
+# В системе нет графического менеджера входа: экран запускает наша служба, поэтому этот шаг установщика не нужен.
+sed -i '/^ *- displaymanager *$/d' /etc/calamares/settings.conf
+rm -f /etc/network/interfaces.d/* ; : > /etc/machine-id
+systemctl disable raspotify shairport-sync smbd nmbd squeezelite tailscaled samba-ad-dc winbind 2>/dev/null || true
+systemctl mask squeezelite nmbd samba-ad-dc
+systemctl enable audiohub-ctl.socket audiohub-web audiohub-engine audiohub-vinylflow audiohub-output audiohub-kiosk audiohub-roon-setup nftables avahi-daemon NetworkManager
+systemctl set-default graphical.target
+apt-get clean

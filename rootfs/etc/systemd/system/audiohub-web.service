@@ -1,0 +1,32 @@
+[Unit]
+Description=AudioHub: интерфейс
+After=network.target audiohub-ctl.socket
+Wants=audiohub-ctl.socket
+
+[Service]
+User=audiohub
+Group=audiohub
+SupplementaryGroups=audio cdrom
+Environment=HOME=/var/lib/audiohub PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -I /opt/audiohub/server.py
+Restart=always
+RestartSec=2
+StateDirectory=audiohub
+StateDirectoryMode=0700
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/music /srv/vinyl /run/audiohub
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+LimitRTPRIO=50
+
+[Install]
+WantedBy=multi-user.target

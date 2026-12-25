@@ -1,0 +1,12 @@
+#!/bin/bash
+# После установки на диск сам ставит Roon Server и всё нужное для приложения Roon на экране.
+# Если нет интернета, systemd повторит попытку.
+set -uo pipefail
+ask() {
+  local r; r=$(printf '%s\n' "$1" | /usr/local/sbin/audiohub-ctl)
+  printf '%s\n' "$r"
+  [[ $r == '{"ok": true'* ]]
+}
+[ -d /opt/RoonServer ] || ask '{"action": "roon", "kind": "server"}' || exit 1
+ask '{"action": "roon_app"}' || exit 1
+touch /var/lib/audiohub-roon-ready

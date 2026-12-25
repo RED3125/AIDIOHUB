@@ -1,0 +1,10 @@
+[Unit]
+Description=AudioHub: системный помощник
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/sbin/audiohub-ctl
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStopSec=5

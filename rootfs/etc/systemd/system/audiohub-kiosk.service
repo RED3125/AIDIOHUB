@@ -1,0 +1,21 @@
+[Unit]
+Description=AudioHub: экран
+After=systemd-user-sessions.service audiohub-web.service plymouth-quit.service
+Wants=audiohub-web.service
+ConditionPathExists=/dev/dri
+
+[Service]
+User=kiosk
+PAMName=login
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+StandardOutput=journal
+Environment=XDG_SESSION_TYPE=x11 XDG_SEAT=seat0 XDG_VTNR=7 LANG=ru_RU.UTF-8
+ExecStart=/usr/bin/xinit /usr/local/bin/audiohub-screen -- /usr/bin/Xorg :0 vt7 -nolisten tcp -keeptty -noreset
+Restart=always
+RestartSec=4
+
+[Install]
+WantedBy=graphical.target
