@@ -8,11 +8,14 @@ if [ ! -x "$start" ] || [ -z "$exe" ]; then
   mkdir -p .local/share/applications .local/share/icons/hicolor/{16x16,32x32,48x48,256x256}/apps
   rm -rf roon-on-wine; cp -r /opt/roon-on-wine roon-on-wine
   # Окно «подождите», пока ставятся компоненты; установщик Roon появится поверх него.
-  xmessage -center -buttons "" "Устанавливаю Roon. Это 10-20 минут. Когда появится окно Roon, нажмите Install." & note=$!
+  page() { chromium --class=audiohub-note --app="data:text/html;charset=utf-8;base64,$(base64 -w0 "$1")" --window-size=680,300 --no-first-run --password-store=basic \
+    --force-device-scale-factor="$(audiohub-scale)" --user-data-dir="$HOME/.note" >/dev/null 2>&1 & note=$!; }
+  page /opt/audiohub/web/wait-roon.html
   (cd roon-on-wine && ./install.sh) > "$HOME/roon-install.log" 2>&1
   kill "$note" 2>/dev/null
   if [ ! -x "$start" ]; then
-    xmessage -center -timeout 30 "Не получилось установить Roon. Проверьте интернет и попробуйте ещё раз."
+    printf '<meta charset=utf-8><body style="background:#17171a;color:#fff;font:20px sans-serif;padding:40px"><h2>Roon не установился</h2>Проверьте интернет и попробуйте ещё раз.' > "$HOME/.note.html"
+    page "$HOME/.note.html"; sleep 30; kill "$note" 2>/dev/null
     exit 1
   fi
 fi
