@@ -1,7 +1,7 @@
 dpkg --add-architecture i386; apt-get -qq update
-DEBIAN_FRONTEND=noninteractive apt-get -qqy install wine wine64 wine32:i386 winetricks wget curl cabextract xvfb openbox chromium xdg-utils wmctrl xdotool imagemagick git x11-utils >/dev/null 2>&1
+DEBIAN_FRONTEND=noninteractive apt-get -qqy install wine wine64 wine32:i386 procps wget curl cabextract xvfb openbox chromium xdg-utils wmctrl xdotool imagemagick git x11-utils >/tmp/apt.log 2>&1 || { tail -20 /tmp/apt.log; exit 1; }
 mkdir -p /opt/audiohub; cp -r /t/rootfs/opt/audiohub/web /opt/audiohub/; cp /t/rootfs/usr/local/bin/* /usr/local/bin/; chmod +x /usr/local/bin/*
-cp /t/rootfs/usr/share/applications/* /usr/share/applications/; mkdir -p /etc/xdg; cp /t/rootfs/etc/xdg/mimeapps.list /etc/xdg/
+cp /t/rootfs/usr/share/applications/* /usr/share/applications/; mkdir -p /etc/xdg; cp /t/rootfs/etc/xdg/mimeapps.list /etc/xdg/; mkdir -p /etc/chromium/policies/managed; cp /t/rootfs/etc/chromium/policies/managed/* /etc/chromium/policies/managed/
 printf '#!/bin/sh\necho 1\n' > /usr/local/bin/audiohub-scale
 git clone -q https://github.com/RoPieee/roon-on-wine /opt/roon-on-wine; git -C /opt/roon-on-wine checkout -q 6b1b502e912be2d843af1cea1890c23859b33b14
 sed -i "s,http://download.roonlabs.com/,https://download.roonlabs.net/," /opt/roon-on-wine/install.sh
