@@ -35,7 +35,7 @@ const play=(m,extra={})=>run(()=>{if(!S.player)throw Error("Аудиовыход
 /* ---- навигация ---- */
 const NAV=[["home","Главная","home"],["lib","Медиатека","lib"],["radio","Радио","radio",1],["files","Папки","files",1],["search","Поиск","search"],["services","Сервисы","svc",1],["roon","Roon","roon",1],["rip","Оцифровка","disc"],["device","Устройство","dev"]];
 /* подключённые сервисы: у каждого свой раздел со своей медиатекой */
-const NOLIB=["builtin","test","filesystem_local","radiobrowser","tunein"],SNAME={qobuz:"Qobuz",tidal:"Tidal",apple_music:"Apple Music",ytmusic:"YouTube Music",spotify:"Spotify",deezer:"Deezer",yandex_music:"Яндекс Музыка"};
+const NOLIB=["builtin","ambient_sounds","test","filesystem_local","radiobrowser","tunein"],SNAME={qobuz:"Qobuz",tidal:"Tidal",apple_music:"Apple Music",ytmusic:"YouTube Music",spotify:"Spotify",deezer:"Deezer",yandex_music:"Яндекс Музыка"};
 let SV=[],SRC=null;
 async function services(){const cf=await ma("config/providers").catch(()=>null);if(!cf)return;const l=cf.filter(c=>c.type==="music"&&c.enabled!==false&&!NOLIB.includes(c.domain)),nm=c=>SNAME[c.domain]||c.name||c.default_name||c.domain;
   FS=cf.find(c=>c.domain==="filesystem_local")?.instance_id||FS;const nx=l.map(c=>({id:c.instance_id,domain:c.domain,name:nm(c)+(l.filter(x=>x.domain===c.domain).length>1&&c.name&&c.name!==nm(c)?` (${c.name})`:"")}));
