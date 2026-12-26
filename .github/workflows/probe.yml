@@ -1,4 +1,4 @@
-name: Проба скачивания Roon
+name: Проба обложек
 on:
   push:
     branches: [probe]
@@ -7,18 +7,7 @@ permissions:
 jobs:
   p:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - run: |
-          U=https://download.roonlabs.net/builds/RoonServer_linuxx64.tar.bz2
-          python3 - <<P || true
-          import urllib.request
-          for ua in (None,"curl/8.14.1","Mozilla/5.0"):
-              r=urllib.request.Request("$U",headers={"User-Agent":ua} if ua else {})
-              try:
-                  x=urllib.request.urlopen(r,timeout=30);print(ua,x.status,x.url,x.headers.get("Content-Length"))
-              except Exception as e: print(ua,repr(e))
-          P
-          curl -sSIL -m 30 $U | head -30
-          curl -fL -m 300 -sS -o r.tbz -w '%{http_code} %{size_download} %{url_effective}\n' $U; tar tjf r.tbz | head -12; tar tjf r.tbz | grep -m3 'start.sh\|check.sh'
-          for u in https://download.roonlabs.net/builds/RoonInstaller64.exe https://download.roonlabs.net/builds/roonserver-installer-linuxx64.sh; do curl -sIL -m 30 $u | grep -i 'HTTP/\|length'; done
+      - uses: actions/checkout@v4
+      - run: bash probe.sh
