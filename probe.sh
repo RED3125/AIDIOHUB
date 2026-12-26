@@ -1,4 +1,4 @@
-sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1; mkdir -p /tmp/m /tmp/s /tmp/r
+(sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg) >/dev/null 2>&1; mkdir -p /tmp/m /tmp/s /tmp/r; which ffmpeg
 cat > /tmp/p.py <<'P'
 import os,sys,subprocess,json,time
 os.environ.update(AUDIOHUB_STATE="/tmp/s",AUDIOHUB_MUSIC="/tmp/m",AUDIOHUB_RUN="/tmp/r");sys.path.insert(0,"rootfs/opt/audiohub");import server as m
