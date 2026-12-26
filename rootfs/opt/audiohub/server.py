@@ -505,11 +505,16 @@ def usb_watch():
             pass
 
 
+def hidden(name):
+    """Служебное имя вида «.Trash». Альбом «...And Justice For All» сюда не относится."""
+    return name.startswith(".") and not name.startswith("..")
+
+
 def music_print():
     """Отпечаток своей папки с музыкой: число файлов, размеры и даты. Диски и сетевые папки сюда не входят."""
     n = size = last = 0
     for root, dirs, files in os.walk(MUSIC):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.ismount(os.path.join(root, d))
+        dirs[:] = [d for d in dirs if not hidden(d) and not os.path.ismount(os.path.join(root, d))
                    and not (root == MUSIC and d == "USB")]
         for f in files:
             try:
@@ -556,7 +561,7 @@ def cover_rank(name):
 def cover_in(d, depth=0):
     """Картинка папки, иначе файл, внутри которого может быть обложка, иначе то же в подпапках."""
     try:
-        ls = sorted((e for e in os.scandir(d) if not e.name.startswith(".")), key=lambda e: e.name.lower())
+        ls = sorted((e for e in os.scandir(d) if not hidden(e.name)), key=lambda e: e.name.lower())
         files = [e for e in ls if e.is_file()]
         dirs = [e for e in ls if e.is_dir()]
     except OSError:
@@ -637,7 +642,7 @@ def sound_dirs(top, limit=0):
     """Папки, где лежат сами файлы с музыкой. USB-диски и сетевые папки не трогаем."""
     n = 0
     for root, dirs, files in os.walk(top):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not os.path.ismount(os.path.join(root, d))
+        dirs[:] = sorted(d for d in dirs if not hidden(d) and not os.path.ismount(os.path.join(root, d))
                          and not (root == os.path.realpath(MUSIC) and d == "USB"))
         if any(f.lower().endswith(SOUND) for f in files):
             yield root
@@ -679,7 +684,7 @@ def dir_tags(d):
     return {k.lower().replace(" ", "_"): v for src in [*j.get("streams", []), j.get("format", {})] for k, v in src.get("tags", {}).items()}
 
 
-DISC = re.compile(r"(?i)(cd|disc|disk|диск)\W*\d+.{0,3}")
+DISC = re.compile(r"(?i)((cd|disc|disk|диск)\W*\d+.{0,3}|(side|сторона)\W*[a-hа-г\d]\d?)")
 YEAR = re.compile(r"(?<!\d)(19|20)\d\d(?!\d)")
 INFO = {}
 
@@ -708,8 +713,15 @@ def dir_info(d):
     return INFO[d][1]
 
 
-EXTRA = []      # папки с музыкой, которых нет среди альбомов движка
+EXTRA = {"list": [], "split": []}      # альбомы-папки и номера альбомов движка, вместо которых их показываем
+TRACKS = {}                             # файл -> что о нём знает движок
 LOOK = threading.Event()
+
+
+def top_dir(rel):
+    """Папка альбома: CD1, CD2 и стороны пластинки относятся к папке над ними."""
+    up = os.path.dirname(rel)
+    return up if up and DISC.fullmatch(os.path.basename(rel)) else rel
 
 
 def pages(c, **a):
@@ -722,32 +734,91 @@ def pages(c, **a):
             return
 
 
+def edition(rel, info):
+    """Название издания по имени папки: без исполнителя и года, но с пометками вроде «LP Remastered»."""
+    name = re.sub(r"_", " ", os.path.basename(rel))
+    artist = re.escape(info["artist"])
+    name = re.sub(rf"(?i)^\s*{artist}\s*[-–—]\s*", "", name) if artist else name
+    name = re.sub(r"^\s*[\[(]?(19|20)\d\d[\])]?\s*[-–—.]*\s*(?=\S)", "", name)
+    return name.strip() or info["name"]
+
+
 def find_extra():
-    """Каждая папка с музыкой должна быть видна в медиатеке, даже если движок её ещё не прочитал или в файлах нет названия альбома."""
+    """Одна папка, один альбом. Находит папки, которых нет среди альбомов движка, и издания, которые движок склеил по одинаковым тегам."""
     ids = [p["instance_id"] for p in ma("config/providers") if p.get("domain") == "filesystem_local"]
     if not ids:
         return
-    albums = {str(a["item_id"]): str(a["name"]).casefold() for a in pages("music/albums/library_items", provider=ids)}
-    known, shared = set(), set()
-    for t in pages("music/tracks/library_items", provider=ids):
-        if str((t.get("album") or {}).get("item_id")) not in albums:
-            continue
-        dirs = {os.path.dirname(m["item_id"].split("::track")[0]) for m in t["provider_mappings"] if m["provider_domain"] == "filesystem_local"}
-        (known if len(dirs) == 1 else shared).update(dirs)
-    root, out, names_ = os.path.realpath(MUSIC), [], set(albums.values())
+    root = os.path.realpath(MUSIC)
+    files = collections.Counter()
+    where = {}
     for d in sound_dirs(root):
-        rel = os.path.relpath(d, root)
-        if d == root or rel in known:
+        if d != root:
+            rel = os.path.relpath(d, root)
+            files[top_dir(rel)] += sum(f.lower().endswith(SOUND) for f in os.listdir(d))
+            where.setdefault(top_dir(rel), d)
+    seen, cover_by, split = {}, collections.defaultdict(set), []
+    for t in pages("music/tracks/library_items", provider=ids):
+        for m in t["provider_mappings"]:
+            if m["provider_domain"] == "filesystem_local":
+                seen[m["item_id"]] = {"name": t["name"], "by": ", ".join(a["name"] for a in t.get("artists") or []), "uri": t["uri"],
+                                      "n": t.get("track_number") or 0, "duration": t.get("duration") or 0, "fmt": m.get("audio_format")}
+    for a in pages("music/albums/library_items", provider=ids):
+        count, cue = collections.Counter(), set()
+        for t in ma("music/albums/album_tracks", item_id=str(a["item_id"]), provider_instance_id_or_domain="library"):
+            for m in t.get("provider_mappings", []):
+                if m["provider_domain"] == "filesystem_local":
+                    f = m["item_id"].split("::track")
+                    top = top_dir(os.path.dirname(f[0]))
+                    count[top] += 1
+                    if len(f) > 1:
+                        cue.add(top)
+        own = [t for t, n in count.items() if t in files and (t in cue or n >= 0.6 * files[t])]
+        if len(own) > 1:
+            split.append(str(a["item_id"]))
+        else:
+            for t in count:
+                cover_by[t].add(a["item_id"])
+        for t in own if len(own) > 1 else ():
+            cover_by[t].discard(None)
+            where.setdefault(t, os.path.join(root, t))
+    out = []
+    for top, d in where.items():
+        if cover_by.get(top):
             continue
         try:
             i = dir_info(d)
         except OSError:
             continue
-        # одна и та же песня из двух папок хранится в движке один раз: проверяем, есть ли альбом с таким названием
-        if rel in shared and i["album"].casefold() in names_:
-            continue
-        out.append({"path": rel, "artist": i["artist"], "name": i["name"], "year": i["year"]})
-    EXTRA[:] = out
+        out.append({"path": top, "artist": i["artist"], "name": i["name"].rsplit(" (", 1)[0] if DISC.fullmatch(os.path.basename(d)) else i["name"], "year": i["year"],
+                    "same": (plain(i["artist"]), i["album"].casefold()), "alt": edition(top, i)})
+    twins = collections.Counter(x["same"] for x in out if x["same"][1])
+    for x in out:      # два издания с одинаковым названием различаем по именам папок
+        alt = x.pop("alt")
+        x["name"] = alt if twins[x.pop("same")] > 1 else x["name"]
+    TRACKS.clear()
+    TRACKS.update(seen)
+    EXTRA.update(list=out, split=split)
+
+
+def folder_tracks(path):
+    """Песни альбома-папки по порядку, с CD1, CD2 и образами, разрезанными по CUE."""
+    root, out = os.path.realpath(MUSIC), []
+    order = lambda n: [int(x) if x.isdigit() else x.casefold() for x in re.split(r"(\d+)", n)]
+    for at, dirs, names_ in os.walk(path):
+        dirs[:] = sorted((d for d in dirs if not hidden(d)), key=order)
+        rel = os.path.relpath(at, root)
+        cue = sorted(k for k in TRACKS if "::track" in k and os.path.dirname(k.split("::track")[0]) == rel)
+        fs = [os.path.join(rel, f) for f in sorted(names_, key=order) if f.lower().endswith(SOUND) and not hidden(f)]
+        items = [f for f in fs if f in TRACKS] or cue or fs
+        items = fs if any(f in TRACKS for f in fs) else items
+        for f in items:
+            k = TRACKS.get(f) or {}
+            out.append({"path": f, "name": k.get("name") or re.sub(r"^\d+[\s.\-_]+(?=\S)", "", os.path.splitext(os.path.basename(f))[0]),
+                        "by": k.get("by", ""), "uri": k.get("uri", ""), "n": k.get("n", 0), "duration": k.get("duration", 0), "fmt": k.get("fmt"),
+                        "disc": os.path.basename(rel) if at != path else ""})
+        if len(out) > 1000:
+            break
+    return out
 
 
 def extra_watch():
@@ -1095,6 +1166,11 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/extra":
             LOOK.set()
             return self.out(200, EXTRA)
+        if u.path == "/api/folder":
+            path = in_music(urllib.parse.parse_qs(u.query, errors="surrogateescape").get("p", [""])[0])
+            if not path or not os.path.isdir(path):
+                return self.out(404, {"error": "Папка не найдена"})
+            return self.out(200, {"tracks": folder_tracks(path), "info": dir_info(next(sound_dirs(path, 1), path))})
         if u.path in ("/stream", "/api/files"):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
             path = in_music(q.get("p", ""))
@@ -1104,7 +1180,7 @@ class H(BaseHTTPRequestHandler):
                 root, got = os.path.realpath(MUSIC), []
                 for at, dirs, files in os.walk(path):
                     dirs.sort()
-                    got += [os.path.relpath(os.path.join(at, f), root) for f in sorted(files) if f.lower().endswith(SOUND) and not f.startswith(".")]
+                    got += [os.path.relpath(os.path.join(at, f), root) for f in sorted(files) if f.lower().endswith(SOUND) and not hidden(f)]
                     if len(got) >= 2000:
                         break
                 return self.out(200, got[:2000])
@@ -1141,7 +1217,7 @@ class H(BaseHTTPRequestHandler):
                 up = False
             return self.out(200, {"guest": True, "scan": scanning(), "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
                                   "name": CONF.get("name", "AudioHub")})
-        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/api/extra")):
+        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/api/extra", "/api/folder")):
             return self.out(404, {"error": "Не найдено"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
@@ -1353,6 +1429,15 @@ class H(BaseHTTPRequestHandler):
                 return self.out(400, {"error": "Установка запускается на экране самого устройства"})
             r = ctl(str(b["action"]), **{k: v for k, v in b.items() if k in ("service", "on", "ssid", "password", "share", "user", "kind", "mac")})
             return self.out(200 if r.get("ok") else 502, r)
+        if p == "/api/rescan":
+            INFO.clear()
+            for f in glob.glob(os.path.join(FOUND, "*.no2")):
+                os.unlink(f)
+            ma("music/sync", providers=[x["instance_id"] for x in ma("config/providers") if x.get("domain") == "filesystem_local"])
+            SCAN["at"] = 0
+            LOOK.set()
+            WAKE.set()
+            return self.out(200, {"ok": True})
         if p == "/api/guests":
             gs = list(CONF.get("guests") or [])
             if b.get("do") == "add":
