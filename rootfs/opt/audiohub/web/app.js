@@ -235,9 +235,9 @@ setInterval(()=>{if(!document.hidden)progress()},500);
 function liveMeta(){if(!HR.live||!("mediaSession" in navigator))return;const o=nowO(),k=o?.uri||"";if(k===LT)return;LT=k;if(o){const u=src(o,512);navigator.mediaSession.metadata=new MediaMetadata({title:o.name||"",artist:by(o),album:o.album?.name||"",artwork:u?[{src:u,sizes:"512x512"}]:[]})}}
 async function queue(){if(!Q||!$("#now.open"))return;const k=[Q.queue_id,Q.items,Q.current_index,Q.shuffle_enabled,Q.current_item?.queue_item_id].join();if(k===qKey)return;qKey=k;
   const l=await ma("player_queues/items",{queue_id:Q.queue_id,limit:60,offset:(Q.current_index||0)+1}).catch(()=>[]);const b=$("#now .q");if(b)b.innerHTML=`<h2>Далее</h2>`+(l.length?l.map((i,k)=>{const m={...(i.media_item||{}),image:i.image,name:i.media_item?.name||i.name,duration:i.duration};return `<button class="tr" data-idx="${esc(i.queue_item_id)}"><span class="n">${k+1}</span><span><b>${esc(m.name)}</b><span class="s">${esc(by(m))}</span></span><time>${fmt(m.duration)}</time></button>`}).join(""):`<p class="mut">Очередь закончилась</p>`)}
-let ticking=false,n=0;
+let ticking=false,n=0,VER="";
 async function tick(){if(ticking||document.hidden||$("#app").hidden)return;ticking=true;
-  try{if(n++%4===0||!S.player){const was=S.live+S.name;S=await get("/api/state");if(was!==S.live+S.name)nav();if(S.engine)await services();const nd=S.new_dac?.id||"";if(nd&&nd!==dacSeen)toast(`Найден ЦАП ${S.new_dac.name}. Выберите его в разделе «Устройство»`);dacSeen=nd}
+  try{if(n++%4===0||!S.player){const was=S.live+S.name;S=await get("/api/state");if(S.version){if(VER&&VER!==S.version&&!HR.live&&A.paused)return location.reload();VER=S.version}if(was!==S.live+S.name)nav();if(S.engine)await services();const nd=S.new_dac?.id||"";if(nd&&nd!==dacSeen)toast(`Найден ЦАП ${S.new_dac.name}. Выберите его в разделе «Устройство»`);dacSeen=nd}
     hereBtn();if(S.player||H()){[Q,PL]=await Promise.all([ma("player_queues/get",{queue_id:S.player}),ma("players/get",{player_id:S.player})]);if(Q)Q.at=Q.elapsed_time_last_updated||Date.now()/1000}else Q=PL=null;
     paint();liveMeta();await queue()}catch(e){}finally{ticking=false}}
 setInterval(tick,1500);document.addEventListener("visibilitychange",tick);
