@@ -22,7 +22,7 @@ const local=o=>{if(!o)return null;const m=(o.provider_mappings||[]).find(x=>x.pr
 const cov=(p,s)=>"/cover?s="+s+"&p="+encodeURIComponent(p).replace(/['()]/g,c=>"%"+c.charCodeAt(0).toString(16));
 const src=(o,s)=>{const i=imgOf(o),p=o&&o.media_type!=="artist"?local(o):null,f=i?"&f="+encodeURIComponent(i):"";return p?(o.media_type==="album"&&o.provider==="library"?`/cover?s=${s}&a=${encodeURIComponent(o.item_id)}`:cov(p,s))+f:i?`/img/${encodeURIComponent(i)}?s=${s}`:null};
 const pic=(u,cls="",alt="♪")=>`<img class="art ${cls}" loading="lazy" alt="" data-alt="${esc(alt)}" src="${esc(u)}">`;
-const art=(o,s=512,cls="")=>{const u=src(o,s),l=["artist","album","playlist"].includes(o?.media_type)&&o.name.trim()[0]||"♪";return u?pic(u,cls,l):`<div class="art ${cls}" aria-hidden="true">${esc(l)}</div>`};
+const art=(o,s=512,cls="")=>{const u=src(o,s),l=["artist","album","playlist","folder"].includes(o?.media_type)&&o.name.trim()[0]||"♪";return u?pic(u,cls,l):`<div class="art ${cls}" aria-hidden="true">${esc(l)}</div>`};
 document.addEventListener("error",e=>{const t=e.target;if(t.matches?.("img.art")){const d=document.createElement("div");d.className=t.className;const u=t.getAttribute("src");if(u.startsWith("/cover"))d.dataset.late=u;d.dataset.alt=t.dataset.alt;if(t.dataset.alt==="dir")d.innerHTML=ic("files");else d.textContent=t.dataset.alt||"♪";t.replaceWith(d)}},true);
 /* обложка ещё ищется в интернете: спрашиваем снова, пока её место видно на экране */
 const LATE={};setInterval(()=>{if(document.hidden)return;const m={};document.querySelectorAll("[data-late]").forEach(d=>{const r=d.getBoundingClientRect();if(r.width&&r.bottom>0&&r.top<innerHeight)(m[d.dataset.late]??=[]).push(d)});
@@ -95,10 +95,11 @@ const inSrc=o=>!SRC||!(o.provider_mappings||[]).length||o.provider_mappings.some
 const shelves=l=>l.filter(([r,i])=>i.length).map(([r,i])=>`<h2>${esc(ROW[r.item_id]||r.name)}</h2><div class="row">${i.slice(0,20).map(tile).join("")}</div>`).join("");
 const shelf=r=>(r.items?.length?Promise.resolve(r.items):ma("music/recommendations/items",{provider:r.provider,item_id:r.item_id}).catch(()=>[])).then(x=>[r,Array.isArray(x)?x:x?.items||[]]);
 /* альбомы по исполнителям: порядок как на вкладке «Исполнители», внутри от ранних к поздним */
-async function byArtist(p){const [al,ar]=await Promise.all([ma("music/albums/library_items",{limit:3000,order_by:"sort_name",provider:p}),ma("music/artists/library_items",{limit:3000,order_by:"sort_name",provider:p}).catch(()=>[])]);if(!al.length)return"";
-  const k=n=>String(n||"").trim().toLocaleLowerCase("ru"),pos=new Map(ar.map((a,i)=>[k(a.name),[i,a]])),g=new Map(),cmp=new Intl.Collator("ru",{numeric:true}).compare;
-  for(const a of al){const f=a.artists?.[0],n=f?.name&&f.name!=="[unknown]"?f.name:"Без исполнителя",q=k(n);if(!g.has(q))g.set(q,{n,f:pos.get(q)?.[1]||null,l:[]});g.get(q).l.push(a)}
-  const last=q=>/^(без исполнителя|various artists|разные исполнители|va)$/.test(q)?1:0;
+const extras=()=>get("/api/extra").then(l=>l.map(x=>({media_type:"folder",name:x.name,year:x.year,artists:x.artist?[{name:x.artist}]:[],provider:FS,item_id:x.path,path:FS+"://"+x.path}))).catch(()=>[]);
+async function byArtist(p){const [al,ar,ex]=await Promise.all([ma("music/albums/library_items",{limit:3000,order_by:"sort_name",provider:p}),ma("music/artists/library_items",{limit:3000,order_by:"sort_name",provider:p}).catch(()=>[]),extras()]);al.push(...ex);if(!al.length)return"";
+  const k=n=>{const t=String(n||"").toLocaleLowerCase("ru").normalize("NFKC").trim().replace(/^(.*),\s*the$/,"$1").replace(/^the\s+/,"").replace(/ё/g,"е").replace(/[^\p{L}\p{N}]+/gu," ").trim();return t||String(n)},pos=new Map(ar.map((a,i)=>[k(a.name),[i,a]]).reverse()),g=new Map(),cmp=new Intl.Collator("ru",{numeric:true}).compare;
+  for(const a of al){const f=a.artists?.[0],n=f?.name&&f.name!=="[unknown]"?f.name.replace(/^(.*),\s*(the)$/i,"$2 $1"):"Без исполнителя",q=k(n);if(!g.has(q))g.set(q,{n,f:pos.get(q)?.[1]||null,l:[]});g.get(q).l.push(a)}
+  const last=q=>/^(без исполнителя|various artists|various|разные исполнители|va)$/.test(q)?1:0;
   return `<div class="groups">${[...g].sort(([a,x],[b,y])=>last(a)-last(b)||(pos.get(a)?.[0]??1e9)-(pos.get(b)?.[0]??1e9)||cmp(x.n,y.n)).map(([,x])=>`<section class="grp"><h2>${x.f?`<button data-open="${ref(x.f)}">${esc(x.n)}</button>`:esc(x.n)}${x.l.length>1?`<small>${x.l.length}</small>`:""}</h2><div>${x.l.sort((a,b)=>(a.year||9999)-(b.year||9999)||cmp(a.name,b.name)).map(a=>`<button class="tile" data-open="${ref(a)}">${art(a)}<b>${esc(a.name)}</b><span>${a.year||"&nbsp;"}</span></button>`).join("")}</div></section>`).join("")}</div>`}
 const libBody=async(k,p)=>{const d=await ma(`music/${k}/library_items`,{limit:3000,order_by:k==="tracks"?"name":"sort_name",...(p?{provider:p}:{})});return d.length?(k==="tracks"?d.map(t=>track(t)).join(""):`<div class="grid">${d.map(tile).join("")}</div>`):""};
 const srcRow=cur=>SV.length?`<div class="more"><button class="btn ${cur?"":"p"}" data-go="lib">Моя музыка</button>${SV.map(x=>`<button class="btn ${cur===x.id?"p":""}" data-go="svc" data-arg="${esc(x.id)}">${esc(x.name)}</button>`).join("")}</div>`:"";
@@ -127,7 +128,7 @@ let FS="",FILES=[];const VIEWS={
     const h=(alb.length?`<h2>Недавно добавленные</h2><div class="row">${alb.map(tile).join("")}</div>`:"")+rs.filter(([r,i])=>i.length&&!skip.has(r.item_id)).map(([r,i])=>`<h2>${esc(ROW[r.item_id]||r.name)}</h2><div class="row">${i.slice(0,20).map(tile).join("")}</div>`).join("");
     return h1("Главная")+(G()?`<div class="more"><button class="btn" data-go="files">Папки</button></div>`:MORE)+(h||empty("Добавьте музыку","Подключите стриминговый сервис, скопируйте файлы по сети или оцифруйте диск.",`<button class="btn p" data-go="services">Подключить сервис</button>`))},
   async lib(k="albums"){if(!FS)await services();SRC=FS||null;
-    return h1("Медиатека")+srcRow("")+box("Искать в своей музыке")+`<div id="rest"><div class="seg">${LIB.map(([i,t])=>`<button data-go="lib" data-arg="${i}" aria-pressed="${i===k}">${t}</button>`).join("")}</div>`+(await (k==="albums"&&FS?byArtist(FS):libBody(k,k==="playlists"?null:FS))||empty("Здесь пока пусто","Здесь музыка с вашего диска. Скопируйте её по сети, и она появится сама через пару минут."))+"</div>"},
+    return h1("Медиатека")+`<p class="mut" id="scan" hidden style="margin:-12px 0 18px"></p>`+srcRow("")+box("Искать в своей музыке")+`<div id="rest"><div class="seg">${LIB.map(([i,t])=>`<button data-go="lib" data-arg="${i}" aria-pressed="${i===k}">${t}</button>`).join("")}</div>`+(await (k==="albums"&&FS?byArtist(FS):libBody(k,k==="playlists"?null:FS))||empty("Здесь пока пусто","Здесь музыка с вашего диска. Скопируйте её по сети, и она появится сама через пару минут."))+"</div>"},
   async svc(id,k){SRC=id;const x=SV.find(v=>v.id===id);if(!x)throw Error("Сервис отключён");let body="";
     if(!k||k==="home"){const rs=(await ma("music/recommendations").catch(()=>[])).filter(r=>r.provider===id||r.provider===x.domain).slice(0,14);body=shelves(await Promise.all(rs.map(shelf)));k=body||k?"home":"albums"}
     if(k!=="home")body=await libBody(k,id);
@@ -189,11 +190,13 @@ const SQ={};
 const box=ph=>`<input id="sq" type="search" placeholder="${esc(ph)}" aria-label="${esc(ph)}" autocomplete="off" style="max-width:560px;margin-bottom:20px"><div id="sr"></div>`;
 function finder(only,key){const q=$("#sq"),b=$("#sr"),rest=$("#rest");if(!q)return;let d;
   const go=async()=>{const t=q.value.trim();if(key)SQ[key]=t;if(rest)rest.hidden=t.length>1;if(t.length<2){b.innerHTML="";return}if(!b.innerHTML)b.innerHTML=`<p class="mut">Ищу…</p>`;
-    try{const r=await ma("music/search",{search_query:t,limit:25,...(only||{})});if(q.value.trim()!==t||!q.isConnected)return;const f=l=>(l||[]).filter(x=>!only||key!=="lib"||inSrc(x)),sec=(n,a,h)=>a.length?`<h2>${n}</h2>${h(a)}`:"",g=a=>`<div class="row">${a.map(tile).join("")}</div>`;
-      b.innerHTML=sec("Исполнители",f(r.artists),g)+sec("Альбомы",f(r.albums),g)+sec("Песни",f(r.tracks),a=>a.slice(0,15).map(x=>track(x)).join(""))+sec("Плейлисты",f(r.playlists),g)+(only?"":sec("Радио",f(r.radio),g))||empty("Ничего не найдено",only?"Проверьте написание.":"Проверьте написание или подключите ещё один сервис.")}
+    try{const [r,ex]=await Promise.all([ma("music/search",{search_query:t,limit:25,...(only||{})}),key==="lib"?extras():[]]);if(q.value.trim()!==t||!q.isConnected)return;const f=l=>(l||[]).filter(x=>!only||key!=="lib"||inSrc(x)),sec=(n,a,h)=>a.length?`<h2>${n}</h2>${h(a)}`:"",g=a=>`<div class="row">${a.map(tile).join("")}</div>`;
+      b.innerHTML=sec("Исполнители",f(r.artists),g)+sec("Альбомы",[...f(r.albums),...ex.filter(x=>(x.name+" "+(x.artists[0]?.name||"")).toLowerCase().includes(t.toLowerCase()))],g)+sec("Песни",f(r.tracks),a=>a.slice(0,15).map(x=>track(x)).join(""))+sec("Плейлисты",f(r.playlists),g)+(only?"":sec("Радио",f(r.radio),g))||empty("Ничего не найдено",only?"Проверьте написание.":"Проверьте написание или подключите ещё один сервис.")}
     catch(e){if(q.isConnected)b.innerHTML=`<p class="mut">${esc(e.message)}</p>`}};
   q.oninput=()=>{clearTimeout(d);d=setTimeout(go,only?450:300)};q.onkeydown=e=>{if(e.key==="Enter"){clearTimeout(d);go();q.blur()}};if(key&&SQ[key]){q.value=SQ[key];go()}}
-const AFTER={device(){cpWas=false;if($("#cp")){cpTick();timer=setInterval(cpTick,1000)}},search(){finder(null);$("#sq").focus()},lib(){finder({providers:["library"]},"lib")},svc(){finder({providers:[SRC]},SRC)},
+let scanWas=null;function scanNote(){const e=$("#scan"),on=S.scan!=null;if(e){e.hidden=!on;e.textContent=on?`Читаю вашу музыку${S.scan?`: ${S.scan}%`:"…"} Альбомы, обложки и годы ещё уточняются.`:""}
+  if(scanWas!=null&&!on&&route[0]==="lib"&&!$("#sq")?.value){const v=$("#view"),y=v.scrollTop;setTimeout(()=>render().then(()=>{v.scrollTop=y}),1500)}scanWas=S.scan}
+const AFTER={device(){cpWas=false;if($("#cp")){cpTick();timer=setInterval(cpTick,1000)}},search(){finder(null);$("#sq").focus()},lib(){scanNote();finder({providers:["library"]},"lib")},svc(){finder({providers:[SRC]},SRC)},
   rip(){ripKey="";ripTick();timer=setInterval(ripTick,700)}};
 
 /* ---- оцифровка ---- */
@@ -239,7 +242,7 @@ let ticking=false,n=0,VER="";
 async function tick(){if(ticking||document.hidden||$("#app").hidden)return;ticking=true;
   try{if(n++%4===0||!S.player){const was=S.live+S.name;S=await get("/api/state");if(S.version){if(VER&&VER!==S.version&&!HR.live&&A.paused)return location.reload();VER=S.version}if(was!==S.live+S.name)nav();if(S.engine)await services();const nd=S.new_dac?.id||"";if(nd&&nd!==dacSeen)toast(`Найден ЦАП ${S.new_dac.name}. Выберите его в разделе «Устройство»`);dacSeen=nd}
     hereBtn();if(S.player||H()){[Q,PL]=await Promise.all([ma("player_queues/get",{queue_id:S.player}),ma("players/get",{player_id:S.player})]);if(Q)Q.at=Q.elapsed_time_last_updated||Date.now()/1000}else Q=PL=null;
-    paint();liveMeta();await queue()}catch(e){}finally{ticking=false}}
+    paint();scanNote();liveMeta();await queue()}catch(e){}finally{ticking=false}}
 setInterval(tick,1500);document.addEventListener("visibilitychange",tick);
 
 /* ---- окна ---- */
@@ -306,7 +309,7 @@ document.addEventListener("click",async e=>{const b=e.target.closest("button");i
   if(d.gcopy)return copyText(d.gcopy);
   if(d.gdel){if(await ask("Отозвать ссылку?","Гость сразу потеряет доступ.","Отозвать"))await run(()=>post("/api/guests",{do:"del",id:d.gdel}));return ACT.guests()}
   if(d.act)return ACT[d.act]?.();
-  if(d.open){const o=items[d.open];return["album","artist","playlist"].includes(o.media_type)?go("open",d.open):play(o.uri)}
+  if(d.open){const o=items[d.open];if(o.media_type==="folder"&&o.path)return go("files",o.path);return["album","artist","playlist"].includes(o.media_type)?go("open",d.open):play(o.uri)}
   if(d.play){const o=items[d.play],c=items[d.ctx];return c?play(c.uri,{start_item:c.media_type==="playlist"?o.uri:o.item_id,shuffle:false}):play(o.uri,d.shuffle?{shuffle:true}:{})}
   if(d.idx)return run(()=>ma("player_queues/play_index",{queue_id:Q.queue_id,index:d.idx}).then(tick));
   if(d.q&&Q){const i={queue_id:Q.queue_id};const a=d.q==="shuffle"?{...i,shuffle_enabled:!Q.shuffle_enabled}:d.q==="repeat"?{...i,repeat_mode:{off:"all",all:"one",one:"off"}[Q.repeat_mode]||"off"}:i;return run(()=>ma("player_queues/"+d.q,a).then(()=>setTimeout(tick,300)))}

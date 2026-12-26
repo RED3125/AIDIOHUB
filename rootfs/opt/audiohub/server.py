@@ -4,7 +4,7 @@
 Работает без прав root. Всё привилегированное делает audiohub-ctl через unix-сокет.
 """
 import array, collections, difflib, glob, hashlib, hmac, http.client, json, math, os, re, secrets
-import signal, socket, subprocess, sys, threading, time, unicodedata, urllib.parse, urllib.request
+import signal, socket, subprocess, sys, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 E = os.environ.get
@@ -669,18 +669,122 @@ def web(url, limit=8 << 20):
         return f.read(limit)
 
 
+def dir_tags(d):
+    """Теги первой песни в папке."""
+    f = next((os.path.join(d, x) for x in sorted(os.listdir(d)) if x.lower().endswith(SOUND)), None)
+    if not f:
+        return {}
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json", "file:" + f], capture_output=True, timeout=20)
+    j = json.loads(r.stdout or b"{}")
+    return {k.lower().replace(" ", "_"): v for src in [*j.get("streams", []), j.get("format", {})] for k, v in src.get("tags", {}).items()}
+
+
+DISC = re.compile(r"(?i)(cd|disc|disk|диск)\W*\d+.{0,3}")
+YEAR = re.compile(r"(?<!\d)(19|20)\d\d(?!\d)")
+INFO = {}
+
+
+def dir_info(d):
+    """Исполнитель, альбом и год папки: из тегов, а чего нет в тегах, из имён папок."""
+    key = os.stat(d).st_mtime_ns
+    if INFO.get(d, (0,))[0] == key:
+        return INFO[d][1]
+    try:
+        t = dir_tags(d)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        t = {}
+    root, disc, top = os.path.realpath(MUSIC), "", d
+    if DISC.fullmatch(os.path.basename(d)) and os.path.dirname(d) != root:
+        disc, top = os.path.basename(d), os.path.dirname(d)
+    base = re.sub(r"_", " ", os.path.basename(top))
+    up = os.path.dirname(top)
+    bare = re.sub(r"[\[({][^\])}]*[\])}]", " ", base)
+    parts = [x.strip() for x in re.split(r"\s+[-–—]\s+|^\s*(?=(?:19|20)\d\d\W)|(?<=\d{4})\.?\s+", bare) if x and x.strip() and not YEAR.fullmatch(x.strip())]
+    artist = t.get("album_artist") or t.get("albumartist") or t.get("artist") or (parts[0] if len(parts) > 1 else os.path.basename(up) if up != root else "")
+    album = t.get("album") or (parts[-1] if parts else base.strip())
+    year = YEAR.search(str(t.get("date") or t.get("year") or "")) or YEAR.search(base)
+    INFO[d] = (key, {"artist": artist.strip(), "name": album.strip() + (f" ({disc})" if disc and disc.lower() not in album.lower() else ""),
+                     "album": str(t.get("album") or "").strip(), "year": int(year[0]) if year else None})
+    return INFO[d][1]
+
+
+EXTRA = []      # папки с музыкой, которых нет среди альбомов движка
+LOOK = threading.Event()
+
+
+def pages(c, **a):
+    off = 0
+    while True:
+        got = ma(c, limit=500, offset=off, **a)
+        yield from got
+        off += len(got)
+        if len(got) < 500:
+            return
+
+
+def find_extra():
+    """Каждая папка с музыкой должна быть видна в медиатеке, даже если движок её ещё не прочитал или в файлах нет названия альбома."""
+    ids = [p["instance_id"] for p in ma("config/providers") if p.get("domain") == "filesystem_local"]
+    if not ids:
+        return
+    albums = {str(a["item_id"]): str(a["name"]).casefold() for a in pages("music/albums/library_items", provider=ids)}
+    known, shared = set(), set()
+    for t in pages("music/tracks/library_items", provider=ids):
+        if str((t.get("album") or {}).get("item_id")) not in albums:
+            continue
+        dirs = {os.path.dirname(m["item_id"].split("::track")[0]) for m in t["provider_mappings"] if m["provider_domain"] == "filesystem_local"}
+        (known if len(dirs) == 1 else shared).update(dirs)
+    root, out, names_ = os.path.realpath(MUSIC), [], set(albums.values())
+    for d in sound_dirs(root):
+        rel = os.path.relpath(d, root)
+        if d == root or rel in known:
+            continue
+        try:
+            i = dir_info(d)
+        except OSError:
+            continue
+        # одна и та же песня из двух папок хранится в движке один раз: проверяем, есть ли альбом с таким названием
+        if rel in shared and i["album"].casefold() in names_:
+            continue
+        out.append({"path": rel, "artist": i["artist"], "name": i["name"], "year": i["year"]})
+    EXTRA[:] = out
+
+
+def extra_watch():
+    while True:
+        LOOK.clear()
+        try:
+            find_extra()
+        except (MAError, OSError, KeyError, TypeError):
+            pass
+        LOOK.wait(45)
+
+
+SCAN = {"at": 0, "now": None}
+
+
+def scanning():
+    """Читает ли движок сейчас папку с музыкой: доля готового в процентах или None."""
+    if time.time() - SCAN["at"] > 6:
+        SCAN["at"] = time.time()
+        try:
+            run = [t for t in ma("tasks/list") if (t.get("metadata") or {}).get("task_domain") == "music_sync" and t.get("status") in ("pending", "running")
+                   and "filesystem_local" in json.dumps([t.get("id"), t.get("metadata")])]
+            SCAN["now"] = max((int(t.get("progress") or 0) for t in run), default=None)
+        except (MAError, OSError, ValueError, TypeError):
+            SCAN["now"] = None
+    return SCAN["now"]
+
+
 def names(d):
     """Исполнитель и альбом: из тегов, иначе из имени папки «Исполнитель - Альбом»."""
     out = []
-    f = next((os.path.join(d, x) for x in sorted(os.listdir(d)) if x.lower().endswith(SOUND)), None)
-    if f:
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json", "file:" + f], capture_output=True, timeout=20)
-        j = json.loads(r.stdout or b"{}")
-        t = {k.lower().replace(" ", "_"): v for src in [*j.get("streams", []), j.get("format", {})] for k, v in src.get("tags", {}).items()}
+    t = dir_tags(d)
+    if t:
         for a in dict.fromkeys(x for x in (t.get("album_artist") or t.get("albumartist"), t.get("artist")) if x):
             if t.get("album"):
                 out.append((a, t["album"]))
-    if re.fullmatch(r"(?i)(cd|disc|disk|диск)\W*\d+.{0,3}", os.path.basename(d)):
+    if DISC.fullmatch(os.path.basename(d)):
         d = os.path.dirname(d)
     base, up = os.path.basename(d), os.path.basename(os.path.dirname(d))
     parts = [x for x in re.split(r"\s+[-–—]\s+", re.sub(r"[_]", " ", base)) if plain(x)]
@@ -702,6 +806,17 @@ def search_cover(artist, album):
     for x in json.loads(web(f"https://api.deezer.com/search/album?limit=15&q={q}")).get("data", []):
         if alike(x.get("artist", {}).get("name"), artist) and alike(x.get("title"), album) and x.get("cover_xl"):
             return x["cover_xl"]
+    clean = lambda t: re.sub(r'["\\\\]', " ", re.sub(r"[\[({][^\])}]*[\])}]", " ", t)).strip()
+    mb = urllib.parse.quote_plus(f'releasegroup:"{clean(album)}" AND artist:"{clean(artist)}"')
+    for x in json.loads(web(f"https://musicbrainz.org/ws/2/release-group?fmt=json&limit=5&query={mb}")).get("release-groups", []):
+        if alike(x.get("title"), album) and any(alike(c.get("name"), artist) for c in x.get("artist-credit", []) if isinstance(c, dict)):
+            url = f"https://coverartarchive.org/release-group/{x['id']}/front-500"
+            time.sleep(1)      # MusicBrainz просит не чаще раза в секунду
+            try:
+                web(url)
+                return url
+            except urllib.error.HTTPError:
+                continue
     return None
 
 
@@ -714,7 +829,7 @@ def want_cover(rel):
     if path:
         path = path if os.path.isdir(path) else os.path.dirname(path)
         for d in sound_dirs(path, 1):
-            if d != os.path.realpath(MUSIC) and not os.path.exists(found_name(d) + ".no"):
+            if d != os.path.realpath(MUSIC) and not os.path.exists(found_name(d) + ".no2"):
                 WANT[d] = True
                 WAKE.set()
 
@@ -726,21 +841,21 @@ def found_name(d):
 def find_cover(d, root):
     """Ищет обложку одной папке. True, если пришлось обращаться в интернет. Неудачу повторяем через неделю."""
     base = found_name(d)
-    if os.path.exists(base + ".jpg") or os.path.exists(base + ".no") and time.time() - os.path.getmtime(base + ".no") < 7 * 86400:
+    if os.path.exists(base + ".jpg") or os.path.exists(base + ".no2") and time.time() - os.path.getmtime(base + ".no2") < 7 * 86400:
         return False
     try:
         if cover(os.path.relpath(d, root), 512):
             return False
         url = next((u for a, b in names(d)[:4] if (u := search_cover(a, b))), None)
         host = urllib.parse.urlsplit(url or "").hostname or ""
-        if url and url.startswith("https://") and host.endswith((".mzstatic.com", ".dzcdn.net")):
+        if url and url.startswith("https://") and (host.endswith((".mzstatic.com", ".dzcdn.net")) or host == "coverartarchive.org"):
             data = web(url)
             if data.startswith((b"\xff\xd8", b"\x89PNG")):
                 with open(base + ".tmp", "wb") as f:
                     f.write(data)
                 os.replace(base + ".tmp", base + ".jpg")
                 return True
-        open(base + ".no", "w").close()
+        open(base + ".no2", "w").close()
     except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as e:
         print("Обложка:", type(e).__name__, file=sys.stderr)      # нет сети или сервис занят: повторим в следующий круг
         time.sleep(5)
@@ -970,6 +1085,9 @@ class H(BaseHTTPRequestHandler):
             return self.engine_img(m[1], size)
         if u.path == "/live" and not s.get("guest"):
             return self.live()
+        if u.path == "/api/extra":
+            LOOK.set()
+            return self.out(200, EXTRA)
         if u.path in ("/stream", "/api/files"):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
             path = in_music(q.get("p", ""))
@@ -1014,9 +1132,9 @@ class H(BaseHTTPRequestHandler):
                 up = bool(own_player()) or True
             except (MAError, OSError):
                 up = False
-            return self.out(200, {"guest": True, "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
+            return self.out(200, {"guest": True, "scan": scanning(), "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
                                   "name": CONF.get("name", "AudioHub")})
-        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files")):
+        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/api/extra")):
             return self.out(404, {"error": "Не найдено"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
@@ -1131,7 +1249,7 @@ class H(BaseHTTPRequestHandler):
             p, up = None, False
         sys_ = ctl("status")
         bt = bt_outputs(sys_)
-        return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(),
+        return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(), "scan": scanning(),
                 "local": s["local"], "volume_mode": CONF.get("volume_mode", "player"),
                 "outputs": [{**c, "caps": dac_caps(c["card"])} for c in cards() if not c["input"]] + bt, "new_dac": new_dac(bt), "output": first(ETC + "/output"),
                 "ma_password": CONF.get("ma_password"), "ma_port": MA[1], "vf_port": VF_PORT, "screen_port": SCREEN_PORT, "name": CONF.get("name", "AudioHub"),
@@ -1396,6 +1514,7 @@ def main():
     threading.Thread(target=usb_watch, daemon=True).start()
     threading.Thread(target=music_watch, daemon=True).start()
     threading.Thread(target=cover_watch, daemon=True).start()
+    threading.Thread(target=extra_watch, daemon=True).start()
     threading.Thread(target=dac_watch, daemon=True).start()
     threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
     threading.Thread(target=Server(("", SCREEN_PORT), ScreenProxy).serve_forever, daemon=True).start()
