@@ -63,7 +63,15 @@ def pw_ok(pw):
     return hmac.compare_digest(stored, pw_hash(pw, bytes.fromhex(stored.split(":")[0])))
 
 
+def screen_token():
+    """Сеанс самого экрана: зависит только от ключа, поэтому переживает перезапуск службы при обновлении."""
+    key = first(os.path.join(RUN, "kiosk.key"))
+    return hmac.new(key.encode(), b"screen", "sha256").hexdigest() if key else ""
+
+
 def new_session(local=False):
+    if local and screen_token():
+        return screen_token()
     tok = secrets.token_urlsafe(32)
     with LOCK:
         now = time.time()
@@ -882,6 +890,8 @@ class H(BaseHTTPRequestHandler):
             if k == "audiohub_guest" and (g := guest_by(v)):
                 return {"exp": float("inf"), "local": False, "guest": g["name"], "id": g["id"]}
             if k == "audiohub" and not self.guests_only:
+                if (real := screen_token()) and hmac.compare_digest(v.encode(), real.encode()):
+                    return {"exp": float("inf"), "local": True}
                 s = SESSIONS.get(hashlib.sha256(v.encode()).hexdigest())
                 if s and s["exp"] > time.time():
                     return s
@@ -1363,8 +1373,9 @@ def main():
     os.umask(0o027)
     os.makedirs(STATE, exist_ok=True)
     if not E("AUDIOHUB_FAKE_LIVE"):
-        with open(os.path.join(RUN, "kiosk.key"), "w") as f:
-            f.write(secrets.token_urlsafe(32))
+        if not first(os.path.join(RUN, "kiosk.key")):      # ключ живёт до перезагрузки, иначе экран после обновления просит пароль
+            with open(os.path.join(RUN, "kiosk.key"), "w") as f:
+                f.write(secrets.token_urlsafe(32))
     code = setup_code()
     if code:
         try:
