@@ -3,8 +3,8 @@
 
 Работает без прав root. Всё привилегированное делает audiohub-ctl через unix-сокет.
 """
-import array, collections, glob, hashlib, hmac, http.client, json, math, os, re, secrets
-import signal, socket, subprocess, sys, threading, time, urllib.parse
+import array, collections, difflib, glob, hashlib, hmac, http.client, json, math, os, re, secrets
+import signal, socket, subprocess, sys, threading, time, unicodedata, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 E = os.environ.get
@@ -583,8 +583,10 @@ def cover(rel, size):
             up = cover_in(os.path.dirname(d), 9) or ""
             src = up if up.lower().endswith(PICS) else src
     src = src and os.path.realpath(src)
-    if not src or not src.startswith(root + "/"):
-        return None
+    return thumb(src, size) if src and src.startswith(root + "/") else None
+
+
+def thumb(src, size):
     st = os.stat(src)
     key = (src, st.st_mtime_ns, st.st_size, size)
     with LOCK:
@@ -604,6 +606,126 @@ def cover(rel, size):
     return data
 
 
+FOUND = os.path.join(STATE, "covers")      # обложки, найденные в интернете: имя файла это хеш папки альбома
+LAT = str.maketrans(dict(zip("абвгдезийклмнопрстуфхцыэё", "abvgdeziiklmnoprstufhcyee"), ж="zh", ч="ch", ш="sh", щ="sch", ъ="", ь="", ю="yu", я="ya"))
+
+
+def found_path(rel):
+    """Сохранённая обложка папки. rel: папка или файл внутри медиатеки."""
+    root = os.path.realpath(MUSIC)
+    path = os.path.realpath(os.path.join(root, rel))
+    if not path.startswith(root + "/"):
+        return None
+    if not os.path.isdir(path):
+        path = os.path.dirname(path)
+    for d in (path, *sound_dirs(path, 3)):
+        f = os.path.join(FOUND, hashlib.sha256(d.encode(errors="surrogateescape")).hexdigest() + ".jpg")
+        if os.path.exists(f):
+            return f
+    return None
+
+
+def sound_dirs(top, limit=0):
+    """Папки, где лежат сами файлы с музыкой. USB-диски и сетевые папки не трогаем."""
+    n = 0
+    for root, dirs, files in os.walk(top):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not os.path.ismount(os.path.join(root, d))
+                         and not (root == os.path.realpath(MUSIC) and d == "USB"))
+        if any(f.lower().endswith(SOUND) for f in files):
+            yield root
+            n += 1
+            if limit and n >= limit:
+                return
+
+
+def plain(raw):
+    """Название без скобок, года, «CD1», знаков и разницы между кириллицей и латиницей."""
+    t = re.sub(r"[\[({][^\])}]*[\])}]", " ", str(raw or "").casefold())
+    t = re.sub(r"\b(cd|disc|disk|диск)\s*\d+\b|\b(19|20)\d\d\b|\b(flac|dsd|dsf|sacd|vinyl|web|remaster(ed)?|deluxe|edition|hi-?res|\d+-\d+)\b", " ", t)
+    if not re.search(r"\w", t):
+        t = str(raw or "").casefold()      # название целиком из года или в скобках: «1984»
+    t = "".join(c for c in unicodedata.normalize("NFKD", t.replace("й", "и").replace("ё", "е")) if not unicodedata.combining(c)).translate(LAT)
+    return " ".join(re.findall(r"\w+", t))
+
+
+def alike(a, b):
+    """Одно и то же название? «II» и «IV», «Live» и студийный альбом считаются разными."""
+    a, b = plain(a), plain(b)
+    mark = [{w for w in x.split() if re.fullmatch(r"\d+|[ivx]+|live|best|hits|demo|acoustic", w)} for x in (a, b)]
+    return bool(a and b) and (a == b or mark[0] == mark[1] and difflib.SequenceMatcher(None, a, b).ratio() >= 0.88)
+
+
+def web(url, limit=8 << 20):
+    req = urllib.request.Request(url, headers={"User-Agent": "AudioHub/1.0 (https://github.com/RED3125/AIDIOHUB)"})
+    with urllib.request.urlopen(req, timeout=20) as f:
+        return f.read(limit)
+
+
+def names(d):
+    """Исполнитель и альбом: из тегов, иначе из имени папки «Исполнитель - Альбом»."""
+    out = []
+    f = next((os.path.join(d, x) for x in sorted(os.listdir(d)) if x.lower().endswith(SOUND)), None)
+    if f:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json", "file:" + f], capture_output=True, timeout=20)
+        j = json.loads(r.stdout or b"{}")
+        t = {k.lower().replace(" ", "_"): v for src in [*j.get("streams", []), j.get("format", {})] for k, v in src.get("tags", {}).items()}
+        for a in dict.fromkeys(x for x in (t.get("album_artist") or t.get("albumartist"), t.get("artist")) if x):
+            if t.get("album"):
+                out.append((a, t["album"]))
+    if re.fullmatch(r"(?i)(cd|disc|disk|диск)\W*\d+.{0,3}", os.path.basename(d)):
+        d = os.path.dirname(d)
+    base, up = os.path.basename(d), os.path.basename(os.path.dirname(d))
+    parts = [x for x in re.split(r"\s+[-–—]\s+", re.sub(r"[_]", " ", base)) if plain(x)]
+    if len(parts) >= 2:
+        out += [(parts[0], parts[-1]), (parts[0], parts[1])]
+    if os.path.dirname(d) != os.path.realpath(MUSIC):
+        out += [(up, parts[-1] if parts else base)]
+    return list(dict.fromkeys(out))
+
+
+def search_cover(artist, album):
+    """Ищет альбом в iTunes и Deezer. Берёт картинку, только если совпали и исполнитель, и название."""
+    q = urllib.parse.quote_plus(re.sub(r"[\[({][^\])}]*[\])}]", " ", f"{artist} {album}").strip())
+    for shop in ("fr", "us"):
+        for x in json.loads(web(f"https://itunes.apple.com/search?term={q}&entity=album&limit=15&country={shop}")).get("results", []):
+            if alike(x.get("artistName"), artist) and alike(x.get("collectionName"), album) and x.get("artworkUrl100"):
+                return re.sub(r"/100x100bb(\.\w+)$", r"/1000x1000bb\1", x["artworkUrl100"])
+        time.sleep(3)      # iTunes разрешает около 20 запросов в минуту
+    for x in json.loads(web(f"https://api.deezer.com/search/album?limit=15&q={q}")).get("data", []):
+        if alike(x.get("artist", {}).get("name"), artist) and alike(x.get("title"), album) and x.get("cover_xl"):
+            return x["cover_xl"]
+    return None
+
+
+def find_covers():
+    """Каждой папке с музыкой без своей картинки ищет обложку один раз, при неудаче повторяет через неделю."""
+    os.makedirs(FOUND, exist_ok=True)
+    root = os.path.realpath(MUSIC)
+    for d in list(sound_dirs(root)):
+        if d == root:
+            continue
+        base = os.path.join(FOUND, hashlib.sha256(d.encode(errors="surrogateescape")).hexdigest())
+        if os.path.exists(base + ".jpg") or os.path.exists(base + ".no") and time.time() - os.path.getmtime(base + ".no") < 7 * 86400:
+            continue
+        try:
+            if cover(os.path.relpath(d, root), 512):
+                continue
+            url = next((u for a, b in names(d)[:4] if (u := search_cover(a, b))), None)
+            host = urllib.parse.urlsplit(url or "").hostname or ""
+            if url and url.startswith("https://") and host.endswith((".mzstatic.com", ".dzcdn.net")):
+                data = web(url)
+                if data.startswith((b"\xff\xd8", b"\x89PNG")):
+                    with open(base + ".tmp", "wb") as f:
+                        f.write(data)
+                    os.replace(base + ".tmp", base + ".jpg")
+                    continue
+            open(base + ".no", "w").close()
+        except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as e:
+            print("Обложка:", type(e).__name__, file=sys.stderr)      # нет сети или сервис занят: повторим в следующий круг
+            time.sleep(5)
+        time.sleep(3)
+
+
 def album_path(item):
     """Файл одной из песен альбома: обложка лежит рядом с ним, а папка может называться как угодно."""
     for t in ma("music/albums/album_tracks", item_id=item, provider_instance_id_or_domain="library"):
@@ -619,6 +741,10 @@ def cover_watch():
     time.sleep(90)
     while True:
         try:
+            find_covers()
+        except OSError:
+            pass
+        try:
             for kind in ("albums", "artists"):
                 off = 0
                 while True:
@@ -628,7 +754,7 @@ def cover_watch():
                             continue
                         tried.add(o["uri"])
                         try:
-                            if kind == "albums" and cover(album_path(o["item_id"]), 512):
+                            if kind == "albums" and (cover(p := album_path(o["item_id"]), 512) or found_path(p)):
                                 continue
                         except (KeyError, OSError, subprocess.SubprocessError):
                             pass
@@ -714,7 +840,10 @@ class H(BaseHTTPRequestHandler):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             size = q["s"] if q.get("s") in ("160", "512", "1024") else "512"
             try:
-                data = cover(album_path(q["a"]) if "a" in q else q.get("p", ""), int(size))
+                p = album_path(q["a"]) if "a" in q else q.get("p", "")
+                data = cover(p, int(size))
+                if not data and (f := found_path(p)):
+                    data = thumb(f, int(size))
             except (OSError, ValueError, KeyError, StopIteration, MAError, subprocess.SubprocessError):
                 data = None
             if data:
