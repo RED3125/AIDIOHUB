@@ -684,9 +684,23 @@ def dir_tags(d):
     return {k.lower().replace(" ", "_"): v for src in [*j.get("streams", []), j.get("format", {})] for k, v in src.get("tags", {}).items()}
 
 
-DISC = re.compile(r"(?i)((cd|disc|disk|диск)\W*\d+(.{0,3}|\s*[\[(].*)|(side|сторона)\W*[a-hа-г\d]\d?)")
+DISC = re.compile(r"(?i)((cd|disc|disk|диск)\W*\d+(.{0,3}|\s*[\[(].*)|(bonus|бонус)[\s._-]*(cd|disc|disk|диск)?\W*\d?|(side|сторона)\W*[a-hа-г\d]\d?)")
 YEAR = re.compile(r"(?<!\d)(19|20)\d\d(?!\d)")
 INFO = {}
+
+
+def folder_year(name):
+    """Год в имени папки: «1986 - Master of Puppets», «Master of Puppets (1986)». Год внутри названия не в счёт."""
+    now = time.localtime().tm_year + 1
+    for rx in (r"^\W*((?:19|20)\d\d)(?!\d|\s*[-–—]\s*(?:19|20)?\d\d(?!\d))", r"[\[(]\s*((?:19|20)\d\d)\s*[\])]", r"\s[-–—]\s*((?:19|20)\d\d)\s*(?:[-–—]|$)"):
+        if (m := re.search(rx, name)) and int(m[1]) <= now:
+            return int(m[1])
+    return None
+
+
+def no_year(name):
+    """«2016.Hardwired» и «1986 - Master of Puppets» без года впереди."""
+    return re.sub(r"^\s*(?:[\[(](?:19|20)\d\d[\])][\s._–—-]*|(?:19|20)\d\d\s*[-–—._]+\s*)(?!(?:19|20)?\d\d(?!\d))(?=\w|\.\.|\W?\w)", "", str(name or "")).strip() or str(name or "")
 
 
 def dir_info(d):
@@ -707,19 +721,38 @@ def dir_info(d):
     parts = [x.strip() for x in re.split(r"\s+[-–—]\s+|^\s*(?=(?:19|20)\d\d\W)|(?<=\d{4})\.?\s+", bare) if x and x.strip() and not YEAR.fullmatch(x.strip())]
     artist = t.get("album_artist") or t.get("albumartist") or t.get("artist") or (parts[0] if len(parts) > 1 else os.path.basename(up) if up != root else "")
     album = t.get("album") or (parts[-1] if parts else base.strip())
-    year = YEAR.search(str(t.get("date") or t.get("year") or "")) or YEAR.search(base)
+    album = no_year(album)
+    year = YEAR.search(str(folder_year(base) or "")) or YEAR.search(str(t.get("date") or t.get("year") or "")) or YEAR.search(base)
     INFO[d] = (key, {"artist": artist.strip(), "name": album.strip() + (f" ({disc})" if disc and disc.lower() not in album.lower() else ""),
                      "album": str(t.get("album") or "").strip(), "year": int(year[0]) if year else None})
     return INFO[d][1]
 
 
-EXTRA = {"list": [], "split": []}      # альбомы-папки и номера альбомов движка, вместо которых их показываем
+EXTRA = {"list": [], "split": [], "fix": {}}      # альбомы-папки и номера альбомов движка, вместо которых их показываем
 TRACKS = {}                             # файл -> что о нём знает движок
 LOOK = threading.Event()
 
 
 MARK = re.compile(r"(?i)[\s._\-–—,]*[\[(]?\s*(?<![^\W_])(cd|disc|disk|диск)[\s._#№-]*(\d{1,2}|one|two|three|four)\b(\s*(of|из|/)\s*\d+)?\s*[\])]?")
 order = lambda n: [(0, int(x), "") if x.isdigit() else (1, 0, x.casefold()) for x in re.split(r"(\d+)", n) if x]
+
+
+disc_order = lambda n: (bool(re.match(r"(?i)bonus|бонус", n)), order(n))      # бонусный диск всегда последний
+
+
+def play_dirs(top):
+    """Что отдать движку, чтобы диски шли по порядку: каждый диск отдельно, если в самой папке альбома песен нет."""
+    got = discs(top)
+    if len(got) == 1:
+        subs = list(sound_dirs(top))
+        if len(subs) > 1 and all(os.path.dirname(x) == top and DISC.fullmatch(os.path.basename(x)) for x in subs):
+            got = sorted(subs, key=lambda x: disc_order(os.path.basename(x)))
+    return got
+
+
+def main_dir(dirs, path=None):
+    """Папка, чьи теги говорят за весь альбом: первый диск, а не бонусный."""
+    return min(dirs, key=lambda d: (disc_order(os.path.basename(d))[0], d), default=path)
 
 
 def undisc(name):
@@ -756,8 +789,8 @@ def one_album(top, dirs):
     root = os.path.realpath(MUSIC)
     if len(discs(os.path.join(root, top))) > 1:
         return True
-    got = {plain(undisc(n)) for d in dirs if (n := dir_info(d)["album"])}
-    head = plain(undisc(edition(top, dir_info(dirs[0]))))
+    got = {plain(undisc(n)) for d in dirs if not re.match(r"(?i)bonus|бонус", os.path.basename(d)) and (n := dir_info(d)["album"])}
+    head = plain(undisc(edition(top, dir_info(main_dir(dirs)))))
     return len(got) < 2 or bool(head) and all(n.startswith(head) for n in got)
 
 
@@ -780,6 +813,9 @@ def edition(rel, info):
     return name.strip() or info["name"]
 
 
+ASK = {}      # альбомы, чей год надо узнать
+
+
 def find_extra():
     """Одна папка, один альбом. Находит папки, которых нет среди альбомов движка, и издания, которые движок склеил по одинаковым тегам."""
     ids = [p["instance_id"] for p in ma("config/providers") if p.get("domain") == "filesystem_local"]
@@ -794,14 +830,20 @@ def find_extra():
             files[top_dir(rel)] += sum(f.lower().endswith(SOUND) for f in os.listdir(d))
             where.setdefault(top_dir(rel), d)
             parts[top_dir(rel)].append(d)
-    joined = {t for t, ds in parts.items() if len(ds) > 1 and all(DISC.fullmatch(os.path.basename(d)) or MARK.search(os.path.basename(d)) for d in ds) and one_album(t, ds)}
+    joined = {t for t, ds in parts.items() if len(ds) > 1 and all(os.path.relpath(d, root) == t or DISC.fullmatch(os.path.basename(d)) or MARK.search(os.path.basename(d)) for d in ds) and one_album(t, ds)}
     seen, cover_by, split = {}, collections.defaultdict(set), []
     for t in pages("music/tracks/library_items", provider=ids):
         for m in t["provider_mappings"]:
             if m["provider_domain"] == "filesystem_local":
                 seen[m["item_id"]] = {"name": t["name"], "by": ", ".join(a["name"] for a in t.get("artists") or []), "uri": t["uri"],
                                       "n": t.get("track_number") or 0, "duration": t.get("duration") or 0, "fmt": m.get("audio_format")}
-    whole = []
+    whole, fixes, ask = [], {}, {}
+
+    def known(artist, title):
+        if not plain(artist) or not plain(title) or plain(artist) in ("various artists", "va", "unknown artist"):
+            return None
+        ask[artist, title] = True
+        return YEARS.get(year_key(artist, title), (None,))[0]
     for a in pages("music/albums/library_items", provider=ids):
         count, cue = collections.Counter(), set()
         tracks = ma("music/albums/album_tracks", item_id=str(a["item_id"]), provider_instance_id_or_domain="library")
@@ -813,30 +855,35 @@ def find_extra():
                     count[top] += 1
                     if len(f) > 1:
                         cue.add(top)
-        whole.append((a["item_id"], count, [t for t, n in count.items() if t in files and (t in cue or n >= 0.6 * files[t])], len(tracks), cue))
+        whole.append((a["item_id"], (a["name"], next((x["name"] for x in a.get("artists") or []), "")), count, [t for t, n in count.items() if t in files and (t in cue or n >= 0.6 * files[t])], len(tracks), cue))
     shown = set()      # папки, которые показываем сами: движок смешал в альбоме две копии, копию из Qobuz или не все файлы
-    for _, count, own, n, cue in whole:
+    for _, _, count, own, n, cue in whole:
         if own and (len(count) > 1 or own[0] in joined or n != count[own[0]] or own[0] not in cue and n != files[own[0]]):
             shown.update(own)
             shown.update(t for t, k in count.items() if k > 2 and t in files)      # вторая копия среди других песен: тоже не теряем
-    for ident, count, own, n, cue in whole:
+    for ident, (title, artist), count, own, n, cue in whole:
         if count and (set(count) <= shown or shown & set(own)):
             split.append(str(ident))
         else:
             for t in count:
                 cover_by[t].add(ident)
+            top = own[0] if len(own) == 1 else None      # год и название берём из имени папки, если в тегах другое
+            fix = {"year": top and folder_year(os.path.basename(top)) or known(artist, no_year(title)), "name": no_year(title) if no_year(title) != title else None}
+            if any(fix.values()):
+                fixes[str(ident)] = {k: v for k, v in fix.items() if v}
     for t in shown:
         cover_by.pop(t, None)
         where.setdefault(t, os.path.join(root, t))
     out = []
     for top, d in where.items():
+        d = main_dir(parts.get(top) or [d])
         if cover_by.get(top):
             continue
         try:
             i = dir_info(d)
         except OSError:
             continue
-        out.append({"path": top, "artist": i["artist"], "name": undisc(i["album"] or edition(top, i)) if top in joined else i["name"].rsplit(" (", 1)[0] if DISC.fullmatch(os.path.basename(d)) else i["name"], "year": i["year"],
+        out.append({"path": top, "artist": i["artist"], "name": undisc(i["album"] or edition(top, i)) if top in joined else i["name"].rsplit(" (", 1)[0] if DISC.fullmatch(os.path.basename(d)) else i["name"], "year": folder_year(os.path.basename(top)) or known(i["artist"], undisc(i["album"] or edition(top, i))) or i["year"],
                     "same": (plain(i["artist"]), undisc(i["album"]).casefold()), "alt": undisc(edition(top, i))})
     twins = collections.Counter(x["same"] for x in out if x["same"][1])
     for x in out:      # два издания с одинаковым названием различаем по именам папок
@@ -846,14 +893,16 @@ def find_extra():
         x["name"] = alt if twins[x.pop("same")] > 1 else x["name"]
     TRACKS.clear()
     TRACKS.update(seen)
-    EXTRA.update(list=out, split=split)
+    EXTRA.update(list=out, split=split, fix=fixes)
+    ASK.clear()
+    ASK.update(ask)
 
 
 def folder_tracks(path):
     """Песни альбома-папки по порядку, с CD1, CD2 и образами, разрезанными по CUE."""
     root, out = os.path.realpath(MUSIC), []
     for at, dirs, names_ in itertools.chain.from_iterable(os.walk(x) for x in discs(path)):
-        dirs[:] = sorted((d for d in dirs if not hidden(d)), key=order)
+        dirs[:] = sorted((d for d in dirs if not hidden(d)), key=disc_order)
         rel = os.path.relpath(at, root)
         cue = sorted(k for k in TRACKS if "::track" in k and os.path.dirname(k.split("::track")[0]) == rel)
         fs = [os.path.join(rel, f) for f in sorted(names_, key=order) if f.lower().endswith(SOUND) and not hidden(f)]
@@ -866,6 +915,118 @@ def folder_tracks(path):
         if len(out) > 1000:
             break
     return out
+
+
+# Динамический диапазон, как у известного измерителя TT DR: чем больше число, тем живее запись.
+DR, DR_LOCK, DR_WAKE = {}, threading.Lock(), threading.Event()
+DR_TODO = collections.OrderedDict()
+DR_FILE = os.path.join(STATE, "dr.json")
+
+
+def cue_part(item):
+    """Песня внутри образа: файл, начало и длина по листу CUE."""
+    cue, n = item.rsplit("::track", 1)
+    raw = open(cue, "rb").read(1 << 20)
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1251", "replace")
+    src, now, marks = "", 0, []
+    for line in text.splitlines():
+        if m := re.match(r'(?i)\s*FILE\s+"?(.+?)"?\s+\w+\s*$', line):
+            src = m[1]
+        elif m := re.match(r"(?i)\s*TRACK\s+(\d+)", line):
+            now = int(m[1])
+        elif m := re.match(r"(?i)\s*INDEX\s+01\s+(\d+):(\d+):(\d+)", line):
+            marks.append((now, src, int(m[1]) * 60 + int(m[2]) + int(m[3]) / 75))
+    k = next(i for i, x in enumerate(marks) if x[0] == int(n))
+    f = os.path.join(os.path.dirname(cue), os.path.basename(marks[k][1]))
+    if not os.path.exists(f):      # в листе часто записано старое имя образа
+        d = os.path.dirname(cue)
+        near = [x for x in os.listdir(d) if x.lower().endswith(SOUND)]
+        stem = os.path.splitext(os.path.basename(cue))[0]
+        f = os.path.join(d, next((x for x in near if os.path.splitext(x)[0] == stem), near[0] if len(near) == 1 else ""))
+    end = marks[k + 1][2] if k + 1 < len(marks) and marks[k + 1][1] == marks[k][1] else None
+    return f, marks[k][2], end and end - marks[k][2]
+
+
+def measure_dr(item):
+    """DR одной песни. По каналам: 20% самых громких трёхсекундных кусков против второго по величине пика."""
+    f, cut = item, []
+    if "::track" in item:
+        f, start, length = cue_part(item)
+        cut = ["-ss", f"{start:.3f}", *(["-t", f"{length:.3f}"] if length else [])]
+    if not os.path.isfile(f):
+        raise OSError("нет файла")
+    rate = 88200
+    if not f.lower().endswith((".dsf", ".dff", ".dsd")):
+        got = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-of", "csv=p=0", "file:" + f], capture_output=True, text=True, timeout=30)
+        rate = int(re.search(r"\d+", got.stdout)[0])
+    af = f"aresample={rate}:osf=flt,asetnsamples=n={rate * 3}:p=0,astats=metadata=1:reset=1:measure_overall=none:measure_perchannel=RMS_level+Peak_level,ametadata=mode=print:file=-"
+    out = subprocess.run(["nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error", *cut, "-i", "file:" + f, "-map", "0:a:0", "-af", af, "-f", "null", "-"],
+                         capture_output=True, text=True, timeout=900).stdout
+    rms, peak = collections.defaultdict(list), collections.defaultdict(list)
+    for ch, what, v in re.findall(r"astats\.(\d+)\.(RMS|Peak)_level=(\S+)", out):
+        x = 0.0 if v in ("-inf", "nan") else 10 ** (float(v) / 20)
+        (rms if what == "RMS" else peak)[ch].append(x)
+    got = []
+    for ch in rms:
+        a, b = sorted(rms[ch]), sorted(peak[ch])
+        loud = a[-max(1, int(len(a) * 0.2 + 0.5)):]
+        mid = math.sqrt(2 * sum(x * x for x in loud) / len(loud))
+        top = b[-2] if len(b) > 1 else b[-1]
+        if mid > 0 and top > 0:
+            got.append(max(0, 20 * math.log10(top / mid)))
+    if not got:
+        raise ValueError("тишина")
+    return int(sum(got) / len(got) + 0.5)
+
+
+def dr_of(paths, first=False):
+    """Готовые значения. Чего ещё нет, ставим в очередь: null значит «считается», -1 «измерить нельзя»."""
+    out = {}
+    for rel in paths:
+        path = in_music(rel.split("::track")[0])
+        if not path or not os.path.isfile(path):
+            continue
+        st = os.stat(path)
+        key = f"{rel}|{st.st_mtime_ns}|{st.st_size}"
+        out[rel] = DR.get(key)
+        if out[rel] is None:
+            with DR_LOCK:
+                DR_TODO[key] = path + ("::track" + rel.rsplit("::track", 1)[1] if "::track" in rel else "")
+                if first:
+                    DR_TODO.move_to_end(key, last=False)
+                while len(DR_TODO) > 300:
+                    DR_TODO.popitem()
+            DR_WAKE.set()
+    return out
+
+
+def dr_watch():
+    try:
+        with open(DR_FILE) as f:
+            DR.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    while True:
+        DR_WAKE.wait()
+        DR_WAKE.clear()
+        while DR_TODO:
+            with DR_LOCK:
+                key, item = DR_TODO.popitem(last=False)
+            if key in DR:
+                continue
+            try:
+                DR[key] = measure_dr(item)
+            except (OSError, ValueError, KeyError, IndexError, TypeError, StopIteration, subprocess.SubprocessError):
+                DR[key] = -1
+            try:
+                with open(DR_FILE + ".tmp", "w") as f:
+                    json.dump(DR, f, ensure_ascii=True)
+                os.replace(DR_FILE + ".tmp", DR_FILE)
+            except OSError:
+                pass
 
 
 def extra_watch():
@@ -950,7 +1111,7 @@ def release_info(d):
     top = os.path.join(root, top_dir(os.path.relpath(d, root)))
     text = " ".join([os.path.basename(top), os.path.basename(d) if d != top else "", str(t.get("album") or "")])
     tag = lambda *ks: next((str(t[k]).strip() for k in ks if str(t.get(k) or "").strip()), "")
-    years = YEAR.search(os.path.basename(top)) or YEAR.search(tag("date", "year"))
+    years = YEAR.search(str(folder_year(os.path.basename(top)) or "")) or YEAR.search(tag("date", "year"))
     code = re.sub(r"\D", "", tag("barcode", "upc", "ean"))
     parts = [x for y in discs(top) for x in sound_dirs(y)]
     return {"id": tag("musicbrainz_albumid", "musicbrainz_album_id"), "group": tag("musicbrainz_releasegroupid", "musicbrainz_release_group_id"),
@@ -959,10 +1120,15 @@ def release_info(d):
             "n": 0 if any(f.lower().endswith(".cue") for x in parts for f in os.listdir(x)) else sum(f.lower().endswith(SOUND) for x in parts for f in os.listdir(x))}
 
 
+MB_LOCK, MB_NEXT = threading.Lock(), [0.0]
+
+
 def mb(what, query, limit=25):
     """Запрос к MusicBrainz: не чаще раза в секунду, а если он занят, то ещё несколько раз."""
-    for wait in (2, 4, 8, 0):
-        time.sleep(1)
+    for wait in (3, 6, 12, 0):
+        with MB_LOCK:      # обложки и годы ищут два потока, а частота общая
+            time.sleep(max(0, MB_NEXT[0] - time.time()))
+            MB_NEXT[0] = time.time() + 1.2
         try:
             return json.loads(web(f"https://musicbrainz.org/ws/2/{what}?fmt=json&limit={limit}&query={urllib.parse.quote_plus(query)}"))
         except urllib.error.HTTPError:
@@ -1151,6 +1317,61 @@ def found_name(d):
 
 
 CHANGED = set()      # чьи картинки сменились: экранам пора взять новые, но не чаще раза в пять минут
+
+
+YEARS = {}      # «исполнитель|альбом» -> [год первого выхода или None, когда спрашивали]
+YEARS_FILE = os.path.join(STATE, "years.json")
+
+
+def year_key(artist, title):
+    return plain(artist) + "|" + plain(undisc(title))
+
+
+def first_year(artist, title):
+    """Год, когда альбом впервые вышел: у переизданий и оцифровок в тегах часто стоит другой."""
+    clean = lambda t: re.sub(r'["\\\\]', " ", t).strip()
+    for name in titles(artist, title):
+        got = []
+        for x in mb("release-group", f'releasegroup:"{clean(name)}" AND artist:"{clean(artist)}"', 50).get("release-groups", []):
+            who = [c.get("name") for c in x.get("artist-credit", []) if isinstance(c, dict)]
+            year = YEAR.match(str(x.get("first-release-date") or ""))
+            if year and alike(x.get("title"), name) and any(alike(w, artist) for w in who):
+                second = {str(t).casefold() for t in x.get("secondary-types") or []}
+                odd = len(second - (kinds(title) | {"soundtrack"})) + 3 * len(kinds(x.get("title")) - kinds(title))
+                rank = (odd, {"album": 0, "ep": 1}.get(str(x.get("primary-type")).casefold(), 2), plain(x["title"]) != plain(name), int(year[0]))
+                got.append(rank)
+        if got:
+            return min(got)[-1]
+        got = [int(y) for who, n, y, _ in shop_covers(f"{artist} {name}") if y.isdigit() and alike(who, artist) and alike(n, name)]
+        if got:
+            return min(got)
+    return None
+
+
+def year_watch():
+    """Узнаёт годы альбомов, если их нет в имени папки. Новые альбомы попадают сюда сами."""
+    try:
+        with open(YEARS_FILE) as f:
+            YEARS.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    while True:
+        for artist, title in list(ASK):
+            key = year_key(artist, title)
+            if key in YEARS and (YEARS[key][0] or time.time() - YEARS[key][1] < 14 * 86400):
+                continue
+            try:
+                YEARS[key] = [first_year(artist, title), time.time()]
+            except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                time.sleep(20)      # нет сети или сервис занят: вернёмся к этому альбому в следующий круг
+                continue
+            try:
+                with open(YEARS_FILE + ".tmp", "w") as f:
+                    json.dump(YEARS, f)
+                os.replace(YEARS_FILE + ".tmp", YEARS_FILE)
+            except OSError:
+                pass
+        time.sleep(30)
 
 
 def tell_covers():
@@ -1424,7 +1645,10 @@ class H(BaseHTTPRequestHandler):
             if not path or not os.path.isdir(path):
                 return self.out(404, {"error": "Папка не найдена"})
             root = os.path.realpath(MUSIC)
-            return self.out(200, {"tracks": folder_tracks(path), "dirs": [os.path.relpath(x, root) for x in discs(path)], "info": dir_info(next(sound_dirs(path, 1), path))})
+            return self.out(200, {"tracks": folder_tracks(path), "dirs": [os.path.relpath(x, root) for x in play_dirs(path)], "info": dir_info(main_dir(sound_dirs(path), path))})
+        if u.path == "/api/dr":
+            q = urllib.parse.parse_qs(u.query, errors="surrogateescape")
+            return self.out(200, dr_of(q.get("p", [""])[0].split("\n")[:100], "now" in q))
         if u.path in ("/stream", "/api/files"):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
             path = in_music(q.get("p", "").split("\n")[0] if u.path == "/api/files" else q.get("p", ""))
@@ -1486,7 +1710,7 @@ class H(BaseHTTPRequestHandler):
                 up = False
             return self.out(200, {"guest": True, "covers": CONF.get("covers", 0), "scan": scanning(), "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
                                   "name": CONF.get("name", "AudioHub")})
-        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/api/extra", "/api/folder")):
+        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/api/extra", "/api/folder", "/api/dr")):
             return self.out(404, {"error": "Не найдено"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
@@ -1894,6 +2118,8 @@ def main():
     threading.Thread(target=music_watch, daemon=True).start()
     threading.Thread(target=cover_watch, daemon=True).start()
     threading.Thread(target=extra_watch, daemon=True).start()
+    threading.Thread(target=dr_watch, daemon=True).start()
+    threading.Thread(target=year_watch, daemon=True).start()
     threading.Thread(target=dac_watch, daemon=True).start()
     threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
     threading.Thread(target=Server(("", SCREEN_PORT), ScreenProxy).serve_forever, daemon=True).start()
