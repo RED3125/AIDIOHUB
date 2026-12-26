@@ -20,7 +20,7 @@ const run=async(f,ok)=>{try{const r=await f();if(ok)toast(ok);return r}catch(e){
 const imgOf=o=>{if(!o)return null;const i=o.image?.proxy_id?o.image:(o.metadata?.images||[]).find(x=>x.type==="thumb")||(o.metadata?.images||[])[0];return i?.proxy_id||(o.album?imgOf(o.album):null)};
 const local=o=>{if(!o)return null;const m=(o.provider_mappings||[]).find(x=>x.provider_domain==="filesystem_local"),p=m?m.item_id:String(o.provider||"").startsWith("filesystem_local")?o.item_id:null;return p?p.replace(/::track.*$/,""):o.album?local(o.album):null};
 const cov=(p,s)=>"/cover?s="+s+"&p="+encodeURIComponent(p).replace(/['()]/g,c=>"%"+c.charCodeAt(0).toString(16));
-const src=(o,s)=>{const i=imgOf(o),p=i?null:local(o);return i?`/img/${encodeURIComponent(i)}?s=${s}`:p&&o.media_type==="album"&&o.provider==="library"?`/cover?s=${s}&a=${encodeURIComponent(o.item_id)}`:p?cov(p,s):null};
+const src=(o,s)=>{const i=imgOf(o),p=o&&o.media_type!=="artist"?local(o):null,f=i?"&f="+encodeURIComponent(i):"";return p?(o.media_type==="album"&&o.provider==="library"?`/cover?s=${s}&a=${encodeURIComponent(o.item_id)}`:cov(p,s))+f:i?`/img/${encodeURIComponent(i)}?s=${s}`:null};
 const pic=(u,cls="",alt="♪")=>`<img class="art ${cls}" loading="lazy" alt="" data-alt="${esc(alt)}" src="${esc(u)}">`;
 const art=(o,s=512,cls="")=>{const u=src(o,s),l=["artist","album","playlist"].includes(o?.media_type)&&o.name.trim()[0]||"♪";return u?pic(u,cls,l):`<div class="art ${cls}" aria-hidden="true">${esc(l)}</div>`};
 document.addEventListener("error",e=>{if(e.target.matches?.("img.art")){const d=document.createElement("div");d.className=e.target.className;if(e.target.dataset.alt==="dir")d.innerHTML=ic("files");else d.textContent=e.target.dataset.alt||"♪";e.target.replaceWith(d)}},true);

@@ -604,6 +604,47 @@ def cover(rel, size):
     return data
 
 
+def album_path(item):
+    """Файл одной из песен альбома: обложка лежит рядом с ним, а папка может называться как угодно."""
+    for t in ma("music/albums/album_tracks", item_id=item, provider_instance_id_or_domain="library"):
+        for m in t.get("provider_mappings", []):
+            if m["provider_domain"] == "filesystem_local":
+                return m["item_id"].split("::track")[0]
+    raise KeyError(item)
+
+
+def cover_watch():
+    """Нет своей обложки: движок ищет её в Cover Art Archive (MusicBrainz), iTunes и других. Сам он делает это раз в сутки."""
+    tried = set()
+    time.sleep(90)
+    while True:
+        try:
+            for kind in ("albums", "artists"):
+                off = 0
+                while True:
+                    page = ma(f"music/{kind}/library_items", limit=200, offset=off)
+                    for o in page:
+                        if o["uri"] in tried or o.get("image") or (o.get("metadata") or {}).get("images"):
+                            continue
+                        tried.add(o["uri"])
+                        try:
+                            if kind == "albums" and cover(album_path(o["item_id"]), 512):
+                                continue
+                        except (KeyError, OSError, subprocess.SubprocessError):
+                            pass
+                        try:
+                            ma("metadata/update_metadata", item=o["uri"])
+                        except MAError:
+                            pass
+                        time.sleep(3)      # не чаще, чтобы не мешать музыке и не перегружать чужие серверы
+                    off += len(page)
+                    if len(page) < 200:
+                        break
+        except (MAError, OSError, KeyError, TypeError):
+            pass
+        time.sleep(180)
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "AudioHub"
@@ -668,28 +709,17 @@ class H(BaseHTTPRequestHandler):
         if m:
             q = urllib.parse.parse_qs(u.query).get("s", ["512"])[0]
             size = q if q in ("160", "512", "1024") else "512"
+            return self.engine_img(m[1], size)
+        if u.path == "/cover":      # своя обложка всегда главнее, найденная движком в интернете (f) запасная
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            size = q["s"] if q.get("s") in ("160", "512", "1024") else "512"
             try:
-                st, data, ct = ma_http("GET", f"/imageproxy/{m[1]}?size={size}", token=CONF.get("ma_token"))
-            except OSError:
-                st = 502
-            if st != 200 or not ct.startswith("image/"):
-                return self.out(404, {"error": "Нет обложки"})
-            return self.out(200, data, ct, Cache_Control="private, max-age=604800",
-                            Content_Security_Policy="sandbox; default-src 'none'")
-        if u.path == "/cover":
-            q = urllib.parse.parse_qs(u.query)
-            try:
-                p = q.get("p", [""])[0]
-                if q.get("a"):      # альбом: ищем обложку рядом с его песней, имя папки может быть любым
-                    ts = ma("music/albums/album_tracks", item_id=q["a"][0], provider_instance_id_or_domain="library")
-                    p = next(m["item_id"] for t in ts for m in t.get("provider_mappings", []) if m["provider_domain"] == "filesystem_local")
-                    p = p.split("::track")[0]
-                data = cover(p, 160 if q.get("s") == ["160"] else 1024 if q.get("s") == ["1024"] else 512)
+                data = cover(album_path(q["a"]) if "a" in q else q.get("p", ""), int(size))
             except (OSError, ValueError, KeyError, StopIteration, MAError, subprocess.SubprocessError):
                 data = None
-            if not data:
-                return self.out(404, {"error": "Нет обложки"})
-            return self.out(200, data, "image/jpeg", Cache_Control="private, max-age=86400")
+            if data:
+                return self.out(200, data, "image/jpeg", Cache_Control="private, max-age=86400")
+            return self.engine_img(q["f"], size) if re.fullmatch(r"[0-9a-f]{16,128}", q.get("f", "")) else self.out(404, {"error": "Нет обложки"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
         if u.path == "/api/job":
@@ -698,6 +728,16 @@ class H(BaseHTTPRequestHandler):
         self.out(404, {"error": "Не найдено"})
 
     do_HEAD = do_GET
+
+    def engine_img(self, image, size):
+        try:
+            st, data, ct = ma_http("GET", f"/imageproxy/{image}?size={size}", token=CONF.get("ma_token"))
+        except OSError:
+            st = 502
+        if st != 200 or not ct.startswith("image/"):
+            return self.out(404, {"error": "Нет обложки"})
+        return self.out(200, data, ct, Cache_Control="private, max-age=604800",
+                        Content_Security_Policy="sandbox; default-src 'none'")
 
     def file(self, name, ctype, **h):
         with open(os.path.join(WEB, name), "rb") as f:
@@ -948,6 +988,7 @@ def main():
     threading.Thread(target=provision, daemon=True).start()
     threading.Thread(target=usb_watch, daemon=True).start()
     threading.Thread(target=music_watch, daemon=True).start()
+    threading.Thread(target=cover_watch, daemon=True).start()
     threading.Thread(target=dac_watch, daemon=True).start()
     threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
     threading.Thread(target=Server(("", SCREEN_PORT), ScreenProxy).serve_forever, daemon=True).start()
