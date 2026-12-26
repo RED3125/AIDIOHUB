@@ -835,7 +835,39 @@ def cover_watch():
         WAKE.wait(180)
 
 
+# Гости: только слушают на своём устройстве. Ни настроек, ни колонок, ни пароля.
+GUEST_LIVE = {}      # соединения гостей со звуком: при отзыве ссылки рвём сразу
+GUEST_PORT = int(E("AUDIOHUB_GUEST_PORT", "8092"))
+GUEST_READ = re.compile(r"music/(search|browse|item_by_uri|recommendations(/items)?|(albums|artists|tracks|playlists|radios)/(library_items|get)|"
+                        r"albums/album_tracks|playlists/playlist_tracks|artists/(artist_albums|artist_tracks|top_tracks))")
+GUEST_PLAY = {"player_queues/" + c for c in ("get", "items", "play_media", "play_index", "play_pause", "next", "previous", "seek", "shuffle", "repeat", "stop")} | {
+    "players/get", "players/cmd/volume_set"}
+GUEST_ARGS = {"queue_id", "player_id", "media", "option", "start_item", "shuffle", "position", "index", "limit", "offset", "shuffle_enabled", "repeat_mode", "volume_level"}
+
+
+def guest_by(token):
+    return next((g for g in CONF.get("guests") or [] if token and hmac.compare_digest(g["token"].encode(), token.encode())), None)
+
+
+def guest_ma(c, a):
+    """Команды движку от гостя: чтение музыки и управление только своим браузером."""
+    if c == "config/providers":
+        return [{k: p.get(k) for k in ("type", "domain", "instance_id", "enabled", "name", "default_name")} for p in ma(c) if p.get("type") == "music"]
+    if GUEST_READ.fullmatch(c):
+        return ma(c, **a)
+    own = [p for p in ma("players/all") if p.get("provider") == "sendspin" and str(p.get("name", "")).startswith("Гость ")]
+    if c == "players/all":
+        return own
+    if c in GUEST_PLAY:
+        a = {k: v for k, v in a.items() if k in GUEST_ARGS}
+        ids = [a[k] for k in ("queue_id", "player_id") if k in a]
+        if len(ids) == 1 and ids[0] in {p["player_id"] for p in own}:
+            return ma(c, **a)
+    raise PermissionError(c)
+
+
 class H(BaseHTTPRequestHandler):
+    guests_only = False
     protocol_version = "HTTP/1.1"
     server_version = "AudioHub"
     sys_version = ""
@@ -845,9 +877,11 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def session(self):
-        for part in self.headers.get("Cookie", "").split(";"):
+        for part in sorted(self.headers.get("Cookie", "").split(";"), key=lambda x: "audiohub_guest" in x):
             k, _, v = part.strip().partition("=")
-            if k == "audiohub":
+            if k == "audiohub_guest" and (g := guest_by(v)):
+                return {"exp": float("inf"), "local": False, "guest": g["name"], "id": g["id"]}
+            if k == "audiohub" and not self.guests_only:
                 s = SESSIONS.get(hashlib.sha256(v.encode()).hexdigest())
                 if s and s["exp"] > time.time():
                     return s
@@ -874,22 +908,29 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
-        if u.path == "/kiosk":
+        if u.path == "/kiosk" and not self.guests_only:
             k = urllib.parse.parse_qs(u.query).get("k", [""])[0]
             real = first(os.path.join(RUN, "kiosk.key"))
             if real and hmac.compare_digest(k, real):
                 return self.out(302, b"", Location="/", Set_Cookie=self.cookie(new_session(True)))
             return self.out(403, {"error": "Нет доступа"})
+        m = re.fullmatch(r"/g/([\w-]{20,64})", u.path)
+        if m:
+            if not guest_by(m[1]):
+                return self.out(404, "Эта ссылка больше не действует".encode(), "text/plain; charset=utf-8")
+            return self.out(302, b"", Location="/", Set_Cookie=f"audiohub_guest={m[1]}; Path=/; HttpOnly; SameSite=Lax; Max-Age={400 * 86400}")
         if u.path in ("/", "/index.html"):
             csp = ("default-src 'self'; media-src 'self' data:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
                    "script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             return self.file("index.html", "text/html; charset=utf-8", Content_Security_Policy=csp)
-        if u.path in ("/app.js", "/app.css", "/icon.svg", "/manifest.json"):
+        if u.path in ("/app.js", "/live.js", "/app.css", "/icon.svg", "/manifest.json"):
             t = {"js": "text/javascript", "css": "text/css", "svg": "image/svg+xml", "json": "application/manifest+json"}
             return self.file(u.path[1:], t[u.path.rsplit(".", 1)[1]] + "; charset=utf-8")
         s = self.session()
         if u.path == "/api/hello":
             first_run = not CONF.get("password")
+            if self.guests_only or s and s.get("guest"):
+                return self.out(200, {"first_run": False, "auth": bool(s), "guest": True, "local": False, "name": CONF.get("name", "AudioHub")})
             return self.out(200, {"first_run": first_run, "auth": bool(s), "local": bool(s and s["local"]),
                                   "code": setup_code() if first_run and s and s["local"] else None,
                                   "live": is_live(), "name": CONF.get("name", "AudioHub")})
@@ -900,6 +941,8 @@ class H(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(u.query).get("s", ["512"])[0]
             size = q if q in ("160", "512", "1024") else "512"
             return self.engine_img(m[1], size)
+        if u.path == "/live":
+            return self.live()
         if u.path in ("/stream", "/api/files"):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
             path = in_music(q.get("p", ""))
@@ -939,6 +982,15 @@ class H(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             return self.engine_img(q["f"], size) if re.fullmatch(r"[0-9a-f]{16,128}", q.get("f", "")) else self.out(404, {"error": "Нет обложки"})
+        if u.path == "/api/state" and s.get("guest"):
+            try:
+                up = bool(own_player()) or True
+            except (MAError, OSError):
+                up = False
+            return self.out(200, {"guest": True, "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
+                                  "name": CONF.get("name", "AudioHub")})
+        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/live")):
+            return self.out(404, {"error": "Не найдено"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
         if u.path == "/api/job":
@@ -947,6 +999,63 @@ class H(BaseHTTPRequestHandler):
         self.out(404, {"error": "Не найдено"})
 
     do_HEAD = do_GET
+
+    def live(self):
+        """Звук любого сервиса в браузер: соединяет страницу с движком. Вход в движок делаем сами, пароль наружу не уходит."""
+        self.close_connection = True
+        org = self.headers.get("Origin")
+        if self.headers.get("Upgrade", "").lower() != "websocket" or org and urllib.parse.urlsplit(org).netloc != self.headers.get("Host"):
+            return self.out(403, {"error": "Чужой источник"})
+        try:
+            up = socket.create_connection(MA, timeout=10)
+        except OSError:
+            return self.out(502, {"error": "Движок ещё запускается"})
+        with up:
+            try:
+                up.sendall((f"GET /sendspin HTTP/1.1\r\nHost: localhost:{MA[1]}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                            f"Sec-WebSocket-Key: {re.sub(r'[^A-Za-z0-9+/=]', '', self.headers.get('Sec-WebSocket-Key', ''))}\r\n\r\n").encode())
+                f = up.makefile("rb")
+                head = b""
+                while not head.endswith(b"\r\n\r\n") and len(head) < 16384 and (line := f.readline(4096)):
+                    head += line
+                msg = json.dumps({"type": "auth", "token": CONF.get("ma_token")}).encode()
+                mask = secrets.token_bytes(4)
+                up.sendall(b"\x81" + (bytes([128 | len(msg)]) if len(msg) < 126 else b"\xfe" + len(msg).to_bytes(2, "big")) + mask
+                           + bytes(c ^ mask[i % 4] for i, c in enumerate(msg)))
+                op, n = f.read(2)
+                n = int.from_bytes(f.read(2), "big") if n == 126 else n
+                if not head.startswith(b"HTTP/1.1 101") or op != 0x81 or b"auth_ok" not in f.read(n):
+                    raise OSError("движок не принял")
+            except (OSError, ValueError):
+                return self.out(502, {"error": "Движок не ответил"})
+            up.settimeout(None)
+            self.connection.settimeout(None)
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.wfile.write(head)
+            who = (self.session() or {}).get("id")
+            GUEST_LIVE[up] = who
+
+            def pump():
+                try:
+                    while d := self.rfile.read1(65536):
+                        up.sendall(d)
+                except (OSError, ValueError):
+                    pass
+                try:
+                    up.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            threading.Thread(target=pump, daemon=True).start()
+            try:
+                while d := f.read1(65536):
+                    self.wfile.write(d)
+            except (OSError, ValueError):
+                pass
+            GUEST_LIVE.pop(up, None)
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def stream(self, path, ctype):
         """Отдаёт файл целиком или частями, как просит браузер при перемотке."""
@@ -1033,6 +1142,15 @@ class H(BaseHTTPRequestHandler):
 
     def route(self, b):
         p, s = self.path, self.session()
+        if self.guests_only or s and s.get("guest"):
+            if not s:
+                return self.out(401, {"error": "Откройте ссылку, которую вам прислали"})
+            if p == "/api/ma":
+                try:
+                    return self.out(200, {"result": guest_ma(str(b["command"]), dict(b.get("args") or {}))})
+                except PermissionError:
+                    pass
+            return self.out(403, {"error": "Недоступно в гостевом режиме"})
         if p == "/api/setup":
             if CONF.get("password"):
                 return self.out(409, {"error": "Уже настроено"})
@@ -1086,6 +1204,23 @@ class H(BaseHTTPRequestHandler):
                 return self.out(400, {"error": "Установка запускается на экране самого устройства"})
             r = ctl(str(b["action"]), **{k: v for k, v in b.items() if k in ("service", "on", "ssid", "password", "share", "user", "kind", "mac")})
             return self.out(200 if r.get("ok") else 502, r)
+        if p == "/api/guests":
+            gs = list(CONF.get("guests") or [])
+            if b.get("do") == "add":
+                name = re.sub(r"[^\w .-]", "", str(b.get("name", "")), flags=re.U).strip()[:30]
+                if not name or len(gs) >= 20:
+                    return self.out(400, {"error": "Напишите имя гостя" if not name else "Слишком много гостей"})
+                gs.append({"id": secrets.token_hex(6), "name": name, "token": secrets.token_urlsafe(32), "at": int(time.time())})
+                save(guests=gs)
+            elif b.get("do") == "del":
+                gs = [g for g in gs if g["id"] != b.get("id")]
+                save(guests=gs)
+                for up in [u for u, who in list(GUEST_LIVE.items()) if who and who == b.get("id")]:
+                    try:
+                        up.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            return self.out(200, {"guests": gs})
         if p == "/api/usb/copy":
             usb_copy(str(b["name"]))
             return self.out(200, {"ok": True})
@@ -1147,7 +1282,7 @@ class VFProxy(H):
     upstream, title = VF, "VinylFlow"
 
     def relay(self):
-        if not self.session() or not CONF.get("password"):
+        if not (s := self.session()) or s.get("guest") or not CONF.get("password"):
             self.close_connection = True
             return self.out(401, "Сначала войдите в AudioHub".encode(), "text/plain; charset=utf-8")
         org = self.headers.get("Origin")
@@ -1205,6 +1340,11 @@ class ScreenProxy(VFProxy):
     upstream, title = SCREEN, "Экран"
 
 
+class GuestH(H):
+    """Вход из интернета (Tailscale Funnel) ведёт только сюда: пароль и настройки здесь не принимаются вообще."""
+    guests_only = True
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
@@ -1239,6 +1379,7 @@ def main():
     threading.Thread(target=dac_watch, daemon=True).start()
     threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
     threading.Thread(target=Server(("", SCREEN_PORT), ScreenProxy).serve_forever, daemon=True).start()
+    threading.Thread(target=Server(("::ffff:127.0.0.1" if Server.address_family == socket.AF_INET6 else "127.0.0.1", GUEST_PORT), GuestH).serve_forever, daemon=True).start()
     Server(("", PORT), H).serve_forever()
 
 

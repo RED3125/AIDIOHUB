@@ -12,7 +12,7 @@ async function post(path,body={}){
   if(r.status===401&&path!=="/api/login"){boot();throw Error("Нужен вход")}
   if(!r.ok)throw Error(d.error||"Ошибка "+r.status);return d}
 async function get(p){const r=await fetch(p);if(r.status===401){boot();throw Error("Нужен вход")}if(!r.ok)throw Error("Ошибка "+r.status);return r.json()}
-const ma=(command,args={})=>H()&&/^(player_queues\/|players\/(get|cmd\/))/.test(command)?here(command.split("/").pop(),args):post("/api/ma",{command,args}).then(d=>d.result);
+const ma=(command,args={})=>H()&&/^(player_queues\/|players\/(get|cmd\/))/.test(command)?here(command,args):post("/api/ma",{command,args}).then(d=>d.result);
 let tt;const toast=m=>{const t=$("#toast");t.textContent=m;t.classList.add("on");clearTimeout(tt);tt=setTimeout(()=>t.classList.remove("on"),4200)};
 const run=async(f,ok)=>{try{const r=await f();if(ok)toast(ok);return r}catch(e){toast(e.message)}};
 
@@ -32,14 +32,23 @@ const items={};let uid=0;const ref=o=>{const k="i"+(++uid);items[k]=o;if(o.media
 const sub=o=>o.media_type==="artist"?"Исполнитель":by(o)||(o.media_type==="playlist"?"Плейлист":o.media_type==="radio"?"Радио":o.subtitle||"");
 const tile=o=>`<button class="tile" data-open="${ref(o)}">${art(o,512,o.media_type==="artist"?"round":"")}<b>${esc(o.name)}</b><span>${esc(sub(o))}</span></button>`;
 const track=(o,n,ctx)=>`<button class="tr" data-uri="${esc(o.uri)}" data-play="${ref(o)}" ${ctx?`data-ctx="${ref(ctx)}"`:""}>${n?`<span class="n">${n}</span>`:art(o,160)}<span><b>${esc(o.name)}</b><span class="s">${esc(by(o))}</span></span><time>${o.duration?fmt(o.duration):""}</time></button>`;
-const empty=(t,p,b="")=>`<div class="empty"><b>${t}</b><div class="mut">${p}</div>${b}</div>`;
+const empty=(t,p,b="")=>G()?`<div class="empty"><b>${t}</b></div>`:`<div class="empty"><b>${t}</b><div class="mut">${p}</div>${b}</div>`;
 const play=(m,extra={})=>run(()=>{if(!S.player&&!H())throw Error("Аудиовыход не найден. Проверьте раздел «Устройство».");return ma("player_queues/play_media",{queue_id:S.player,media:m,option:"replace",...extra}).then(()=>setTimeout(tick,500))});
 
 /* ---- слушать здесь: звук в этом телефоне или компьютере, а не в колонках ---- */
-const mem=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){}},A=new Audio(),KNOWN={};
-const HR={on:mem("here")==="1",list:[],i:0,shuffle:false,repeat:"off",conv:false,bad:0,free:false},H=()=>HR.on&&!S.local;
+const G=()=>!!hello.guest;const mem=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){}},A=new Audio(),KNOWN={};
+const HR={on:mem("here")==="1",list:[],i:0,shuffle:false,repeat:"off",conv:false,bad:0,free:false,live:false},H=()=>(HR.on||G())&&!S.local;
 const SILENT="data:audio/wav;base64,UklGRuwAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YcgAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==";
-document.addEventListener("click",()=>{if(H()&&!HR.free){HR.free=true;if(!A.src){A.src=SILENT;A.play().catch(()=>{})}}},true);
+document.addEventListener("click",()=>{if(H())liveMake()?.unlock().catch(()=>{});if(H()&&!HR.free){HR.free=true;if(!A.src){A.src=SILENT;A.play().catch(()=>{})}}},true);
+/* сервисы и радио: браузер становится плеером движка, звук приходит через AudioHub */
+let LV=null,LP=null,LT="";
+function liveMake(){if(LV||!window.LiveAudio)return LV;const {clientId}=LiveAudio.loadSendspinClientIdentity();LV=new LiveAudio.SendspinPlayer({url:(location.protocol==="https:"?"wss://":"ws://")+location.host+"/live",clientName:(G()?"Гость ":"Браузер ")+clientId.slice(0,10),productName:"AudioHub",codecs:["flac","pcm"],correctionMode:"quality-local",minBufferMs:1500,reconnect:{maxAttempts:40}});LV.tag=(G()?"Гость ":"Браузер ")+clientId.slice(0,10);return LV}
+const liveLoad=()=>window.LiveAudio?Promise.resolve():new Promise((ok,no)=>{const x=document.createElement("script");x.src="/live.js";x.onload=ok;x.onerror=()=>no(Error("Не загрузился плеер"));document.head.append(x)});
+const eng=(command,args)=>post("/api/ma",{command,args}).then(d=>d.result);
+async function liveReady(){await liveLoad();liveMake();if(!LV.isConnected)await LV.connect();
+  for(let i=0;i<30;i++){const x=(await eng("players/all",{})).find(p=>p.name===LV.tag&&p.available);if(x)return LP=x.player_id;await new Promise(r=>setTimeout(r,300))}throw Error("Это устройство не подключилось к движку. Обновите страницу и попробуйте снова")}
+const liveStop=()=>{if(HR.live&&LP)eng("player_queues/stop",{queue_id:LP}).catch(()=>{});HR.live=false};
+if(HR.on)liveLoad().catch(()=>{});
 const hereLoad=(i,conv=false,at=0)=>{const t=HR.list[i];if(!t)return A.pause();HR.i=i;HR.conv=conv||!/\.(mp3|flac|wav|m4a|ogg|opus)$/i.test(t.path);if(HR.conv&&!conv)toast("Готовлю файл для этого устройства…");
   A.src="/stream?p="+encodeURIComponent(t.path)+(HR.conv?"&t=1":"");if(at)A.currentTime=at;A.play().catch(e=>{if(e.name==="NotAllowedError")toast("Нажмите кнопку воспроизведения")});
   if("mediaSession" in navigator){const u=src(t,512);navigator.mediaSession.metadata=new MediaMetadata({title:t.name,artist:by(t),album:t.album?.name||"",artwork:u?[{src:u,sizes:"512x512"}]:[]})}
@@ -48,25 +57,30 @@ const hereNext=auto=>{if(auto&&HR.repeat==="one")return hereLoad(HR.i);if(HR.i+1
 const herePrev=()=>{if(A.currentTime>5||!HR.i)A.currentTime=0;else hereLoad(HR.i-1)};
 A.onended=()=>{if(H()&&HR.list.length)hereNext(true)};A.onplaying=()=>{HR.bad=0;tick()};A.onpause=()=>tick();
 A.onerror=()=>{if(!H()||!HR.list.length||A.src.startsWith("data:"))return;if(!HR.conv)return hereLoad(HR.i,true);toast(`Не удалось открыть «${HR.list[HR.i].name}»`);if(++HR.bad<3)hereNext(true)};
-if("mediaSession" in navigator)for(const [k,f] of [["play",()=>A.play()],["pause",()=>A.pause()],["nexttrack",()=>hereNext()],["previoustrack",herePrev],["seekto",e=>{A.currentTime=e.seekTime}]])try{navigator.mediaSession.setActionHandler(k,f)}catch(e){}
+if("mediaSession" in navigator)for(const [k,f] of [["play",()=>HR.live?ma("player_queues/play_pause",{}):A.play()],["pause",()=>HR.live?ma("player_queues/play_pause",{}):A.pause()],["nexttrack",()=>HR.live?ma("player_queues/next",{}):hereNext()],["previoustrack",()=>HR.live?ma("player_queues/previous",{}):herePrev()],["seekto",e=>HR.live?ma("player_queues/seek",{position:Math.round(e.seekTime)}):(A.currentTime=e.seekTime)]])try{navigator.mediaSession.setActionHandler(k,f)}catch(e){}
 const mix=l=>{for(let i=l.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[l[i],l[j]]=[l[j],l[i]]}return l};
 async function hereTracks(m){if(Array.isArray(m))return(await Promise.all(m.map(hereTracks))).flat();
   const [,pr,t,id]=/^([^:]+):\/\/([^/]+)\/([^]+)$/.exec(m)||[],a={item_id:id,provider_instance_id_or_domain:pr};
   if(t==="folder")return(await get("/api/files?p="+encodeURIComponent(id))).map(p=>KNOWN[pr+"://track/"+p]||{name:p.split("/").pop().replace(/\.\w+$/,""),provider:pr,item_id:p,uri:pr+"://track/"+p,media_type:"track"});
   if(t==="album")return ma("music/albums/album_tracks",a);if(t==="playlist")return ma("music/playlists/playlist_tracks",a);if(t==="artist")return ma("music/artists/artist_tracks",a);
   return[KNOWN[m]||await ma("music/item_by_uri",{uri:m})]}
+function hereFile(ok,a){ok.forEach((x,n)=>{x.n=n;x.qid="h"+n});let s=a.start_item?Math.max(0,ok.findIndex(x=>x.uri===a.start_item||x.item_id===a.start_item)):0;HR.shuffle=!!a.shuffle;HR.list=a.shuffle?mix(ok):ok;HR.bad=0;return hereLoad(s)}
 const herePath=t=>{const m=(t.provider_mappings||[]).find(x=>x.provider_domain==="filesystem_local"),p=m?m.item_id:String(t.provider||"").startsWith("filesystem_local")?t.item_id:null;return p&&!p.includes("::track")?p:null};
-async function here(c,a){const l=HR.list,t=l[HR.i];switch(c){
-  case"play_media":{const all=await hereTracks(a.media),ok=all.map(x=>({...x,path:herePath(x)})).filter(x=>x.path);if(!ok.length)throw Error(all.length?"На этом устройстве звучит только ваша музыка с диска. Сервисы играют через колонки.":"Здесь нет музыки");
-    ok.forEach((x,n)=>{x.n=n;x.qid="h"+n});let s=a.start_item?Math.max(0,ok.findIndex(x=>x.uri===a.start_item||x.item_id===a.start_item)):0;HR.shuffle=!!a.shuffle;HR.list=a.shuffle?mix(ok):ok;HR.bad=0;return hereLoad(s)}
+const remote=m=>(Array.isArray(m)?m:[m]).some(u=>!/^(library|filesystem_local[^:]*):/.test(u)||/^library:\/\/(radio|podcast|audiobook)/.test(u));
+async function herePlay(a){let all=null;if(!remote(a.media)){all=await hereTracks(a.media);if(!all.length)throw Error("Здесь нет музыки")}
+  if(all&&all.every(herePath)){liveStop();return hereFile(all.map(x=>({...x,path:herePath(x)})),a)}
+  A.pause();HR.list=[];toast("Подключаю звук к этому устройству…");await liveReady();HR.live=true;Q=null;return eng("player_queues/play_media",{...a,queue_id:LP})}
+async function here(cmd,a){const c=cmd.split("/").pop();if(c==="play_media")return herePlay(a);
+  if(HR.live)return eng(cmd,{...a,...(cmd.startsWith("players/")?{player_id:LP}:{queue_id:LP})});
+  const l=HR.list,t=l[HR.i];switch(c){
   case"play_pause":if(!t)return;return A.paused?A.play():A.pause();case"next":return hereNext();case"previous":return herePrev();case"seek":A.currentTime=a.position;return;
   case"play_index":return hereLoad(l.findIndex(x=>x.qid===a.index));case"volume_set":A.volume=a.volume_level/100;return;case"repeat":HR.repeat=a.repeat_mode;return;
   case"shuffle":HR.shuffle=a.shuffle_enabled;HR.list=HR.shuffle?[...l.slice(0,HR.i+1),...mix(l.slice(HR.i+1))]:[...l].sort((x,y)=>x.n-y.n);if(t)HR.i=HR.list.indexOf(t);return;
   case"items":return l.slice(a.offset,a.offset+a.limit).map(x=>({queue_item_id:x.qid,name:x.name,duration:x.duration,media_item:x}));
   default:return"player_id"in a?{player_id:"here",volume_level:Math.round(A.volume*100)}:{queue_id:"here",state:t&&!A.paused?"playing":"paused",elapsed_time:A.currentTime||0,items:l.length,current_index:HR.i,shuffle_enabled:HR.shuffle,repeat_mode:HR.repeat,
     current_item:t?{queue_item_id:t.qid,name:t.name,duration:t.duration||(isFinite(A.duration)?A.duration:0),media_item:t}:null}}}
-function hereBtn(){const b=$("#here");b.hidden=!!S.local||$("#app").hidden;b.setAttribute("aria-pressed",H());b.innerHTML=`${ic("vol")}<span>${H()?"Звук: здесь":"Звук: колонки"}</span>`}
-function hereToggle(){HR.on=!HR.on;mem("here",HR.on?"1":"0");if(HR.on){HR.free=true;if(!HR.list.length){A.src=SILENT;A.play().catch(()=>{})}}else A.pause();Q=PL=null;nowKey=qKey="";hereBtn();toast(HR.on?"Теперь музыка играет на этом устройстве":"Теперь музыка играет через колонки");tick()}
+function hereBtn(){const b=$("#here");b.hidden=!!S.local||G()||$("#app").hidden;b.setAttribute("aria-pressed",H());b.innerHTML=`${ic("vol")}<span>${H()?"Звук: здесь":"Звук: колонки"}</span>`}
+function hereToggle(){HR.on=!HR.on;mem("here",HR.on?"1":"0");if(HR.on){HR.free=true;if(!HR.list.length){A.src=SILENT;A.play().catch(()=>{})}liveLoad().then(()=>liveMake()?.unlock()).catch(()=>{})}else{A.pause();liveStop();if(LV){LV.disconnect("user_request");LP=null}}Q=PL=null;nowKey=qKey="";hereBtn();toast(HR.on?"Теперь музыка играет на этом устройстве":"Теперь музыка играет через колонки");tick()}
 
 /* ---- навигация ---- */
 const NAV=[["home","Главная","home"],["lib","Медиатека","lib"],["radio","Радио","radio",1],["files","Папки","files",1],["search","Поиск","search"],["services","Сервисы","svc",1],["roon","Roon","roon",1],["rip","Оцифровка","disc"],["device","Устройство","dev"]];
@@ -81,7 +95,7 @@ const shelves=l=>l.filter(([r,i])=>i.length).map(([r,i])=>`<h2>${esc(ROW[r.item_
 const shelf=r=>(r.items?.length?Promise.resolve(r.items):ma("music/recommendations/items",{provider:r.provider,item_id:r.item_id}).catch(()=>[])).then(x=>[r,Array.isArray(x)?x:x?.items||[]]);
 const libBody=async(k,p)=>{const d=await ma(`music/${k}/library_items`,{limit:3000,order_by:k==="tracks"?"name":"sort_name",...(p?{provider:p}:{})});return d.length?(k==="tracks"?d.map(t=>track(t)).join(""):`<div class="grid">${d.map(tile).join("")}</div>`):""};
 const srcRow=cur=>SV.length?`<div class="more"><button class="btn ${cur?"":"p"}" data-go="lib">Моя музыка</button>${SV.map(x=>`<button class="btn ${cur===x.id?"p":""}" data-go="svc" data-arg="${esc(x.id)}">${esc(x.name)}</button>`).join("")}</div>`:"";
-function nav(){$("#nav").innerHTML=`<div class="brand"><img src="/icon.svg" alt="">${esc(S.name||"AudioHub")}</div>`+NAV.map(([k,t,i,w])=>`<button class="${w?"wide":""}" data-go="${k}" ${route[0]===k?"aria-current=page":""}>${ic(i)}${t}</button>`+(k==="lib"?SV.map(x=>`<button class="wide" data-go="svc" data-arg="${esc(x.id)}" ${route[0]==="svc"&&route[1]===x.id?"aria-current=page":""}>${ic("note")}<span class="cut">${esc(x.name)}</span></button>`).join(""):"")).join("")+`<div class="sp"></div>`+(S.live?`<div class="live">Работает с флешки. После перезагрузки настройки сбросятся.<button data-act="install">Установить на диск</button></div>`:"")}
+function nav(){$("#nav").innerHTML=`<div class="brand"><img src="/icon.svg" alt="">${esc(S.name||"AudioHub")}</div>`+NAV.filter(x=>!G()||["home","lib","radio","files","search"].includes(x[0])).map(([k,t,i,w])=>`<button class="${w?"wide":""}" data-go="${k}" ${route[0]===k?"aria-current=page":""}>${ic(i)}${t}</button>`+(k==="lib"?SV.map(x=>`<button class="wide" data-go="svc" data-arg="${esc(x.id)}" ${route[0]==="svc"&&route[1]===x.id?"aria-current=page":""}>${ic("note")}<span class="cut">${esc(x.name)}</span></button>`).join(""):"")).join("")+`<div class="sp"></div>`+(S.live?`<div class="live">Работает с флешки. После перезагрузки настройки сбросятся.<button data-act="install">Установить на диск</button></div>`:"")}
 function go(...r){if(r[0]==="back")r=hist.pop()||["home"];else hist.push(route);route=r;nav();render()}
 async function render(){
   clearInterval(timer);const v=$("#view"),my=route;v.scrollTop=0;v.innerHTML=`<h1>${{home:"Главная",lib:"Медиатека",radio:"Радио",files:"Папки",search:"Поиск",services:"Сервисы",roon:"Roon",rip:"Оцифровка",device:"Устройство"}[my[0]]||""}</h1><p class="mut">Загрузка…</p>`;
@@ -103,7 +117,7 @@ let FS="",FILES=[];const VIEWS={
       ...rows.map(r=>(r.items?.length?Promise.resolve(r.items):ma("music/recommendations/items",{provider:r.provider,item_id:r.item_id}).catch(()=>[])).then(x=>[r,Array.isArray(x)?x:x?.items||[]]))]);
     const skip=new Set(["recently_added_albums"]);
     const h=(alb.length?`<h2>Недавно добавленные</h2><div class="row">${alb.map(tile).join("")}</div>`:"")+rs.filter(([r,i])=>i.length&&!skip.has(r.item_id)).map(([r,i])=>`<h2>${esc(ROW[r.item_id]||r.name)}</h2><div class="row">${i.slice(0,20).map(tile).join("")}</div>`).join("");
-    return h1("Главная")+MORE+(h||empty("Добавьте музыку","Подключите стриминговый сервис, скопируйте файлы по сети или оцифруйте диск.",`<button class="btn p" data-go="services">Подключить сервис</button>`))},
+    return h1("Главная")+(G()?`<div class="more"><button class="btn" data-go="files">Папки</button><button class="btn" data-go="radio">Радио</button></div>`:MORE)+(h||empty("Добавьте музыку","Подключите стриминговый сервис, скопируйте файлы по сети или оцифруйте диск.",`<button class="btn p" data-go="services">Подключить сервис</button>`))},
   async lib(k="albums"){if(!FS)await services();SRC=FS||null;
     return h1("Медиатека")+srcRow("")+`<div class="seg">${LIB.map(([i,t])=>`<button data-go="lib" data-arg="${i}" aria-pressed="${i===k}">${t}</button>`).join("")}</div>`+(await libBody(k,k==="playlists"?null:FS)||empty("Здесь пока пусто","Здесь музыка с вашего диска. Скопируйте её по сети, и она появится сама через пару минут."))},
   async svc(id,k){SRC=id;const x=SV.find(v=>v.id===id);if(!x)throw Error("Сервис отключён");let body="";
@@ -149,6 +163,7 @@ let FS="",FILES=[];const VIEWS={
     <h2>Диски с музыкой</h2><div class="set">${(S.disks||[]).length?S.disks.map(d=>`<div class="kv"><div>${esc(d.name)}<small>${d.gb} ГБ, музыка уже видна в медиатеке</small></div><div class="acts" style="margin:0;flex-wrap:nowrap"><button class="btn" data-ucopy="${esc(d.name)}" ${S.job?.busy?"disabled":""}>Скопировать</button><button class="btn" data-eject="${esc(d.name)}">Извлечь</button></div></div>`).join(""):`<div class="mut">Подключите USB-диск, он появится здесь сам. AudioHub ничего на него не пишет.</div>`}${(S.sys?.local_disks||[]).map(d=>`<div class="kv"><div>${esc(d.label||"Диск без имени")}<small>Внутри этого компьютера, ${d.gb} ГБ, ${esc(d.fs)}</small></div><button class="btn" data-mount="${esc(d.name)}">Подключить</button></div>`).join("")}${S.job?.kind==="copy"?`<div id="cp"></div>`:""}</div>
     <h2>Сеть и доступ</h2><div class="set"><div class="kv"><div>Адрес в домашней сети<small>${(y.ips||[]).map(i=>"http://"+esc(i)).join("<br>")||"Нет сети"}</small></div><button class="btn" data-act="wifi">Wi-Fi</button></div>
     <div class="kv"><div>Удалённый доступ<small>${y.tailscale?.running?`Включён: <br>http://${esc(y.tailscale.name)}`:"Tailscale: этот плеер, Roon ARC и файлы вне дома, без открытых портов"}</small></div><button class="btn" data-act="ts">${y.tailscale?.running?"Выключить":"Включить"}</button></div>
+    <div class="kv"><div>Гости<small>Ссылка для близких: только слушать у себя, без настроек и без ваших колонок</small></div><button class="btn" data-act="guests">Открыть</button></div>
     ${S.local?"":`<div class="kv"><div>Экран устройства<small>Roon, Audacity и плеер с этого компьютера. Подстраивается под размер окна</small></div><a class="btn" style="color:inherit;text-decoration:none" target="_blank" rel="noopener" href="http://${location.hostname}:${S.screen_port}/vnc.html?autoconnect=1&resize=scale&reconnect=1&show_dot=1">Открыть</a></div>`}
     ${tg("samba","Папка «Музыка» в сети","Имя: audiohub, пароль как у интерфейса")}<div class="kv"><div>Сетевое хранилище<small>${esc(y.nas||"Не подключено")}</small></div><button class="btn" data-act="nas">${y.nas?"Изменить":"Подключить NAS"}</button></div></div>
     <h2>Экран</h2><div class="set"><div class="kv"><div>Пропала картинка?<small>Включает изображение заново. Работает и с телефона, на клавиатуре Ctrl+F12</small></div><button class="btn" data-act="picture">Вернуть</button></div></div>
@@ -182,6 +197,7 @@ const el=()=>Q?Math.min(Q.current_item?.duration||1e9,Q.elapsed_time+(Q.state===
 const nowO=()=>{const c=Q?.current_item,m=PL?.current_media;return c?{name:c.media_item?.name||c.name,artists:c.media_item?.artists,image:c.image,album:c.media_item?.album,provider_mappings:c.media_item?.provider_mappings,provider:c.media_item?.provider,item_id:c.media_item?.item_id,duration:c.duration,uri:c.media_item?.uri}:null};
 function quality(){const sd=Q?.current_item?.streamdetails;if(!sd)return[];const f=sd.audio_format,o=[];
   if(f)o.push([f.bit_depth>0&&["flac","alac","wav","aiff","pcm","mqa","dsf","dff"].includes(f.content_type)?`${f.content_type.toUpperCase()} ${f.bit_depth}/${f.sample_rate/1000}`:`${String(f.content_type).toUpperCase()}${f.bit_rate?" "+f.bit_rate+" кбит/с":""}`]);
+  if(H()){o.push(["Звук здесь"]);return o}
   if(S.hw)o.push([`ЦАП: ${S.hw.rate/1000} кГц`]);
   const out=sd.audio_processing?.outputs?.find(x=>x.player_ids.includes(S.player));
   if(out?.fidelity.bit_perfect&&S.volume_mode==="fixed")o.push(["Бит-в-бит","ok"]);return o}
@@ -200,13 +216,14 @@ function progress(){const d=Q?.current_item?.duration||0,e=el();
   document.querySelectorAll("[data-seek]").forEach(r=>{const a=r.matches(":active"),x=r.closest(".mid,.left"),v=a?+r.value:e;if(!a){r.value=e;r.style.setProperty("--p",(d?e/d*100:0)+"%")}
     x.querySelector(".t0").textContent=d?fmt(v):"";x.querySelector(".t1").textContent=d?"-"+fmt(Math.max(0,d-v)):""})}
 setInterval(()=>{if(!document.hidden)progress()},500);
+function liveMeta(){if(!HR.live||!("mediaSession" in navigator))return;const o=nowO(),k=o?.uri||"";if(k===LT)return;LT=k;if(o){const u=src(o,512);navigator.mediaSession.metadata=new MediaMetadata({title:o.name||"",artist:by(o),album:o.album?.name||"",artwork:u?[{src:u,sizes:"512x512"}]:[]})}}
 async function queue(){if(!Q||!$("#now.open"))return;const k=[Q.queue_id,Q.items,Q.current_index,Q.shuffle_enabled,Q.current_item?.queue_item_id].join();if(k===qKey)return;qKey=k;
   const l=await ma("player_queues/items",{queue_id:Q.queue_id,limit:60,offset:(Q.current_index||0)+1}).catch(()=>[]);const b=$("#now .q");if(b)b.innerHTML=`<h2>Далее</h2>`+(l.length?l.map((i,k)=>{const m={...(i.media_item||{}),image:i.image,name:i.media_item?.name||i.name,duration:i.duration};return `<button class="tr" data-idx="${esc(i.queue_item_id)}"><span class="n">${k+1}</span><span><b>${esc(m.name)}</b><span class="s">${esc(by(m))}</span></span><time>${fmt(m.duration)}</time></button>`}).join(""):`<p class="mut">Очередь закончилась</p>`)}
 let ticking=false,n=0;
 async function tick(){if(ticking||document.hidden||$("#app").hidden)return;ticking=true;
   try{if(n++%4===0||!S.player){const was=S.live+S.name;S=await get("/api/state");if(was!==S.live+S.name)nav();if(S.engine)await services();const nd=S.new_dac?.id||"";if(nd&&nd!==dacSeen)toast(`Найден ЦАП ${S.new_dac.name}. Выберите его в разделе «Устройство»`);dacSeen=nd}
     hereBtn();if(S.player||H()){[Q,PL]=await Promise.all([ma("player_queues/get",{queue_id:S.player}),ma("players/get",{player_id:S.player})]);if(Q)Q.at=Q.elapsed_time_last_updated||Date.now()/1000}else Q=PL=null;
-    paint();await queue()}catch(e){}finally{ticking=false}}
+    paint();liveMeta();await queue()}catch(e){}finally{ticking=false}}
 setInterval(tick,1500);document.addEventListener("visibilitychange",tick);
 
 /* ---- окна ---- */
@@ -233,7 +250,16 @@ async function flow(m,st){let alive=true,poll,goog=false;const stop=()=>{alive=f
   dlg.onclose=stop;step(st)}
 
 /* ---- действия ---- */
-let dacSeen="";const ACT={async dac(){const d=S.new_dac;if(!d)return;if(S.volume_mode==="fixed"&&!(await ask("Полный уровень на выходе","Убавьте громкость на усилителе до минимума, прежде чем продолжить.","Убавил, продолжить")))return;await run(()=>post("/api/audio",{output:d.id,volume_mode:S.volume_mode}),"ЦАП выбран");setTimeout(refresh,1500)},reload:render,now(){const n=$("#now"),o=n.classList.toggle("open");n.inert=!o;$("#app").inert=o;qKey="";if(o)queue();else $("#bar .what")?.focus()},jobstop:()=>run(()=>post("/api/job/stop")),
+let dacSeen="";const copyText=async t=>{try{await navigator.clipboard.writeText(t)}catch(e){const a=document.createElement("textarea");a.value=t;dlg.append(a);a.select();const ok=document.execCommand("copy");a.remove();if(!ok)return toast("Не скопировалось, выделите ссылку вручную")}toast("Ссылка скопирована")};
+const ACT={
+  async guests(){const l=(await run(()=>post("/api/guests",{})))?.guests;if(!l)return;const t=S.sys?.tailscale||{},base=t.funnel?"https://"+t.name:t.running?"http://"+t.name:"http://"+(S.sys?.ips?.[0]||location.hostname);
+    show(`<h2>Гости</h2><p>Гость слушает вашу музыку и подключённые сервисы на своём устройстве. Настройки, колонки и пароль ему недоступны.</p>${l.map(g=>`<div style="padding:10px 0;border-top:1px solid var(--line)"><div class="kv"><b>${esc(g.name)}</b><span class="acts" style="margin:0;flex-wrap:nowrap"><button class="btn p" data-gcopy="${esc(base+"/g/"+g.token)}">Скопировать</button><button class="btn" data-gdel="${esc(g.id)}">Отозвать</button></span></div><small class="mut" style="overflow-wrap:anywhere;user-select:all">${esc(base+"/g/"+g.token)}</small></div>`).join("")}
+      <form id="gf" style="margin:12px 0"><label class="f"><span>Новый гость</span><input name="name" placeholder="Например: Папа" maxlength="30" required></label><button class="btn ${l.length?"":"p"}">Создать ссылку</button></form>
+      <div class="kv" style="border-top:1px solid var(--line);padding-top:12px"><div>Открывать без Tailscale<small>${t.funnel?"Включено: ссылка работает в любом браузере":t.running?"Сейчас гостю нужен Tailscale. Включите, и хватит одной ссылки":"Сначала включите «Удалённый доступ»"}</small></div><input class="sw" type="checkbox" aria-label="Открывать без Tailscale" id="gn" ${t.funnel?"checked":""} ${t.running?"":"disabled"}></div><div class="acts" style="margin-top:14px"><button class="btn" data-x>Закрыть</button></div>`);
+    $("#gf").onsubmit=async e=>{e.preventDefault();if(await run(()=>post("/api/guests",{do:"add",name:e.target.elements.name.value})))ACT.guests()};
+    $("#gn").onchange=async e=>{const on=e.target.checked;e.target.disabled=true;toast(on?"Открываю доступ…":"Закрываю…");const r=await run(()=>post("/api/sys",{action:"guest_net",on}));
+      if(r?.url)return show(`<h2>Разрешите доступ в Tailscale</h2><p>Откройте страницу, войдите и подтвердите включение Funnel. Потом вернитесь сюда и включите переключатель ещё раз.</p><p style="overflow-wrap:anywhere">${esc(r.url)}</p><div class="acts"><a class="btn p" style="text-decoration:none" target="_blank" rel="noopener" href="${esc(r.url)}">Открыть страницу</a><button class="btn" data-act="guests">Готово</button></div>`);
+      await refresh();ACT.guests()}},async dac(){const d=S.new_dac;if(!d)return;if(S.volume_mode==="fixed"&&!(await ask("Полный уровень на выходе","Убавьте громкость на усилителе до минимума, прежде чем продолжить.","Убавил, продолжить")))return;await run(()=>post("/api/audio",{output:d.id,volume_mode:S.volume_mode}),"ЦАП выбран");setTimeout(refresh,1500)},reload:render,now(){const n=$("#now"),o=n.classList.toggle("open");n.inert=!o;$("#app").inert=o;qKey="";if(o)queue();else $("#bar .what")?.focus()},jobstop:()=>run(()=>post("/api/job/stop")),
   async install(){if(!S.local)return toast("Установка запускается на экране самого устройства");
     const st=await post("/api/sys",{action:"install_state"}).catch(()=>({}));if(st.status==="busy"||st.status==="ok")return installing();
     show("<h2>Установка на диск</h2><p>Ищу диски…</p>");const r=await run(()=>post("/api/sys",{action:"install_list"}));if(!r)return dlg.close();
@@ -257,6 +283,8 @@ document.addEventListener("click",async e=>{const b=e.target.closest("button");i
   if("x"in d)return dlg.close();
   if(d.go)return go(d.go,...(d.arg?[d.arg]:[]),...(d.tab?[d.tab]:[]));
   if(b.id==="here")return hereToggle();
+  if(d.gcopy)return copyText(d.gcopy);
+  if(d.gdel){if(await ask("Отозвать ссылку?","Гость сразу потеряет доступ.","Отозвать"))await run(()=>post("/api/guests",{do:"del",id:d.gdel}));return ACT.guests()}
   if(d.act)return ACT[d.act]?.();
   if(d.open){const o=items[d.open];return["album","artist","playlist"].includes(o.media_type)?go("open",d.open):play(o.uri)}
   if(d.play){const o=items[d.play],c=items[d.ctx];return c?play(c.uri,{start_item:c.media_type==="playlist"?o.uri:o.item_id,shuffle:false}):play(o.uri,d.shuffle?{shuffle:true}:{})}
@@ -290,8 +318,9 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape"&&$("#now.open"))ACT.
 
 /* ---- вход и первый запуск ---- */
 async function boot(){const g=$("#gate");try{hello=await fetch("/api/hello").then(r=>r.json())}catch{return setTimeout(boot,2000)}
-  if(hello.auth&&!hello.first_run){g.classList.remove("open");g.innerHTML="";$("#app").hidden=false;n=0;await tick();nav();return render()}
+  if(hello.auth&&!hello.first_run){g.classList.remove("open");g.innerHTML="";$("#app").hidden=false;if(G())liveLoad().then(()=>liveMake()).catch(()=>{});n=0;await tick();nav();return render()}
   $("#app").hidden=true;g.classList.add("open");
+  if(G()){g.innerHTML=`<form><img src="/icon.svg" alt=""><h1>${esc(hello.name)}</h1><p>Откройте ссылку, которую вам прислали. Если она не работает, попросите новую.</p></form>`;return}
   if(!hello.first_run){g.innerHTML=`<form><img src="/icon.svg" alt=""><h1>${esc(hello.name)}</h1><p>Введите пароль устройства</p><label class="f"><span>Пароль</span><input type="password" name="password" autocomplete="current-password" required autofocus></label><button class="btn p" style="width:100%">Войти</button></form>`;$("form",g).onsubmit=e=>{e.preventDefault();run(()=>post("/api/login",{password:e.target.password.value}).then(boot))};return}
   const out=hello.local?await post("/api/cards").catch(()=>[]):[];
   g.innerHTML=`<form><img src="/icon.svg" alt=""><h1>Настроим звук</h1><p>${hello.local?`Можно настроить и с телефона: откройте адрес устройства и введите код <b style="color:var(--tx)">${esc(hello.code)}</b>`:"Код показан на экране устройства"}</p>${hello.local?"":`<label class="f"><span>Код с экрана</span><input name="code" inputmode="numeric" maxlength="6" required></label>`}<label class="f"><span>Название</span><input name="name" value="AudioHub" maxlength="30"></label>${hello.local?`<label class="f"><span>Аудиовыход</span><select name="output">${out.map(o=>`<option value="${esc(o.id)}" ${o.usb?"selected":""}>${esc(o.name)}${o.usb?" (USB)":""}</option>`).join("")||"<option value=''>ЦАП не найден, выберу позже</option>"}</select></label>`:""}${volOpts("player")}<label class="f"><span>Пароль для телефона и сети (от 8 символов)</span><input type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required></label><button class="btn p" style="width:100%">Начать слушать</button></form>`;
