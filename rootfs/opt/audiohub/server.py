@@ -801,9 +801,11 @@ def find_extra():
             if m["provider_domain"] == "filesystem_local":
                 seen[m["item_id"]] = {"name": t["name"], "by": ", ".join(a["name"] for a in t.get("artists") or []), "uri": t["uri"],
                                       "n": t.get("track_number") or 0, "duration": t.get("duration") or 0, "fmt": m.get("audio_format")}
+    whole = []
     for a in pages("music/albums/library_items", provider=ids):
         count, cue = collections.Counter(), set()
-        for t in ma("music/albums/album_tracks", item_id=str(a["item_id"]), provider_instance_id_or_domain="library"):
+        tracks = ma("music/albums/album_tracks", item_id=str(a["item_id"]), provider_instance_id_or_domain="library")
+        for t in tracks:
             for m in t.get("provider_mappings", []):
                 if m["provider_domain"] == "filesystem_local":
                     f = m["item_id"].split("::track")
@@ -811,14 +813,21 @@ def find_extra():
                     count[top] += 1
                     if len(f) > 1:
                         cue.add(top)
-        own = [t for t, n in count.items() if t in files and (t in cue or n >= 0.6 * files[t])]
-        if len(own) > 1 or count and set(count) <= joined:      # диски склеиваем сами: движок без номеров дисков путает порядок песен
-            split.append(str(a["item_id"]))
+        whole.append((a["item_id"], count, [t for t, n in count.items() if t in files and (t in cue or n >= 0.6 * files[t])], len(tracks), cue))
+    shown = set()      # папки, которые показываем сами: движок смешал в альбоме две копии, копию из Qobuz или не все файлы
+    for _, count, own, n, cue in whole:
+        if own and (len(count) > 1 or own[0] in joined or n != count[own[0]] or own[0] not in cue and n != files[own[0]]):
+            shown.update(own)
+            shown.update(t for t, k in count.items() if k > 2 and t in files)      # вторая копия среди других песен: тоже не теряем
+    for ident, count, own, n, cue in whole:
+        if count and (set(count) <= shown or shown & set(own)):
+            split.append(str(ident))
         else:
             for t in count:
-                cover_by[t].add(a["item_id"])
-        for t in own if len(own) > 1 else ():
-            where.setdefault(t, os.path.join(root, t))
+                cover_by[t].add(ident)
+    for t in shown:
+        cover_by.pop(t, None)
+        where.setdefault(t, os.path.join(root, t))
     out = []
     for top, d in where.items():
         if cover_by.get(top):
@@ -832,6 +841,8 @@ def find_extra():
     twins = collections.Counter(x["same"] for x in out if x["same"][1])
     for x in out:      # два издания с одинаковым названием различаем по именам папок
         alt = x.pop("alt")
+        if plain(alt) == plain(x["artist"]):      # папка названа просто именем группы: берём название из тегов
+            alt = x["name"]
         x["name"] = alt if twins[x.pop("same")] > 1 else x["name"]
     TRACKS.clear()
     TRACKS.update(seen)
@@ -998,7 +1009,9 @@ def exact_cover(artist, title, i):
             n += 4
         elif i["year"] and x.get("date"):
             n -= 3
-        n += (2 if vinyl else -3) if i["vinyl"] else (-1 if vinyl else 0)
+        n += (2 if vinyl else -3) if i["vinyl"] else 0
+        if re.search(r"(?i)cassette|reel|8-track|dat|video|vhs", " ".join(str(m.get("format")) for m in x.get("media") or [])):      # у кассет обложку обрезали
+            n -= 4
         n += 1 if i["n"] and x.get("track-count") == i["n"] else 0
         n -= 3 * len(marks - i["kinds"]) + len(i["kinds"] - marks)
         if n >= 4:
