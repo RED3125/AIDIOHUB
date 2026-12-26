@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Roon
+Exec=/usr/local/bin/audiohub-roon-link %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/roon;
