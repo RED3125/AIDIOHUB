@@ -505,11 +505,16 @@ def usb_watch():
             pass
 
 
+def hidden(name):
+    """Служебное имя вида «.Trash». Альбом «...And Justice For All» сюда не относится."""
+    return name.startswith(".") and not name.startswith("..")
+
+
 def music_print():
     """Отпечаток своей папки с музыкой: число файлов, размеры и даты. Диски и сетевые папки сюда не входят."""
     n = size = last = 0
     for root, dirs, files in os.walk(MUSIC):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.ismount(os.path.join(root, d))
+        dirs[:] = [d for d in dirs if not hidden(d) and not os.path.ismount(os.path.join(root, d))
                    and not (root == MUSIC and d == "USB")]
         for f in files:
             try:
@@ -556,7 +561,7 @@ def cover_rank(name):
 def cover_in(d, depth=0):
     """Картинка папки, иначе файл, внутри которого может быть обложка, иначе то же в подпапках."""
     try:
-        ls = sorted((e for e in os.scandir(d) if not e.name.startswith(".")), key=lambda e: e.name.lower())
+        ls = sorted((e for e in os.scandir(d) if not hidden(e.name)), key=lambda e: e.name.lower())
         files = [e for e in ls if e.is_file()]
         dirs = [e for e in ls if e.is_dir()]
     except OSError:
@@ -637,7 +642,7 @@ def sound_dirs(top, limit=0):
     """Папки, где лежат сами файлы с музыкой. USB-диски и сетевые папки не трогаем."""
     n = 0
     for root, dirs, files in os.walk(top):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not os.path.ismount(os.path.join(root, d))
+        dirs[:] = sorted(d for d in dirs if not hidden(d) and not os.path.ismount(os.path.join(root, d))
                          and not (root == os.path.realpath(MUSIC) and d == "USB"))
         if any(f.lower().endswith(SOUND) for f in files):
             yield root
@@ -679,7 +684,7 @@ def dir_tags(d):
     return {k.lower().replace(" ", "_"): v for src in [*j.get("streams", []), j.get("format", {})] for k, v in src.get("tags", {}).items()}
 
 
-DISC = re.compile(r"(?i)(cd|disc|disk|диск)\W*\d+.{0,3}")
+DISC = re.compile(r"(?i)((cd|disc|disk|диск)\W*\d+.{0,3}|(side|сторона)\W*[a-hа-г\d]\d?)")
 YEAR = re.compile(r"(?<!\d)(19|20)\d\d(?!\d)")
 INFO = {}
 
@@ -708,8 +713,15 @@ def dir_info(d):
     return INFO[d][1]
 
 
-EXTRA = []      # папки с музыкой, которых нет среди альбомов движка
+EXTRA = {"list": [], "split": []}      # альбомы-папки и номера альбомов движка, вместо которых их показываем
+TRACKS = {}                             # файл -> что о нём знает движок
 LOOK = threading.Event()
+
+
+def top_dir(rel):
+    """Папка альбома: CD1, CD2 и стороны пластинки относятся к папке над ними."""
+    up = os.path.dirname(rel)
+    return up if up and DISC.fullmatch(os.path.basename(rel)) else rel
 
 
 def pages(c, **a):
@@ -722,32 +734,91 @@ def pages(c, **a):
             return
 
 
+def edition(rel, info):
+    """Название издания по имени папки: без исполнителя и года, но с пометками вроде «LP Remastered»."""
+    name = re.sub(r"_", " ", os.path.basename(rel))
+    artist = re.escape(info["artist"])
+    name = re.sub(rf"(?i)^\s*{artist}\s*[-–—]\s*", "", name) if artist else name
+    name = re.sub(r"^\s*[\[(]?(19|20)\d\d[\])]?\s*[-–—.]*\s*(?=\S)", "", name)
+    return name.strip() or info["name"]
+
+
 def find_extra():
-    """Каждая папка с музыкой должна быть видна в медиатеке, даже если движок её ещё не прочитал или в файлах нет названия альбома."""
+    """Одна папка, один альбом. Находит папки, которых нет среди альбомов движка, и издания, которые движок склеил по одинаковым тегам."""
     ids = [p["instance_id"] for p in ma("config/providers") if p.get("domain") == "filesystem_local"]
     if not ids:
         return
-    albums = {str(a["item_id"]): str(a["name"]).casefold() for a in pages("music/albums/library_items", provider=ids)}
-    known, shared = set(), set()
-    for t in pages("music/tracks/library_items", provider=ids):
-        if str((t.get("album") or {}).get("item_id")) not in albums:
-            continue
-        dirs = {os.path.dirname(m["item_id"].split("::track")[0]) for m in t["provider_mappings"] if m["provider_domain"] == "filesystem_local"}
-        (known if len(dirs) == 1 else shared).update(dirs)
-    root, out, names_ = os.path.realpath(MUSIC), [], set(albums.values())
+    root = os.path.realpath(MUSIC)
+    files = collections.Counter()
+    where = {}
     for d in sound_dirs(root):
-        rel = os.path.relpath(d, root)
-        if d == root or rel in known:
+        if d != root:
+            rel = os.path.relpath(d, root)
+            files[top_dir(rel)] += sum(f.lower().endswith(SOUND) for f in os.listdir(d))
+            where.setdefault(top_dir(rel), d)
+    seen, cover_by, split = {}, collections.defaultdict(set), []
+    for t in pages("music/tracks/library_items", provider=ids):
+        for m in t["provider_mappings"]:
+            if m["provider_domain"] == "filesystem_local":
+                seen[m["item_id"]] = {"name": t["name"], "by": ", ".join(a["name"] for a in t.get("artists") or []), "uri": t["uri"],
+                                      "n": t.get("track_number") or 0, "duration": t.get("duration") or 0, "fmt": m.get("audio_format")}
+    for a in pages("music/albums/library_items", provider=ids):
+        count, cue = collections.Counter(), set()
+        for t in ma("music/albums/album_tracks", item_id=str(a["item_id"]), provider_instance_id_or_domain="library"):
+            for m in t.get("provider_mappings", []):
+                if m["provider_domain"] == "filesystem_local":
+                    f = m["item_id"].split("::track")
+                    top = top_dir(os.path.dirname(f[0]))
+                    count[top] += 1
+                    if len(f) > 1:
+                        cue.add(top)
+        own = [t for t, n in count.items() if t in files and (t in cue or n >= 0.6 * files[t])]
+        if len(own) > 1:
+            split.append(str(a["item_id"]))
+        else:
+            for t in count:
+                cover_by[t].add(a["item_id"])
+        for t in own if len(own) > 1 else ():
+            cover_by[t].discard(None)
+            where.setdefault(t, os.path.join(root, t))
+    out = []
+    for top, d in where.items():
+        if cover_by.get(top):
             continue
         try:
             i = dir_info(d)
         except OSError:
             continue
-        # одна и та же песня из двух папок хранится в движке один раз: проверяем, есть ли альбом с таким названием
-        if rel in shared and i["album"].casefold() in names_:
-            continue
-        out.append({"path": rel, "artist": i["artist"], "name": i["name"], "year": i["year"]})
-    EXTRA[:] = out
+        out.append({"path": top, "artist": i["artist"], "name": i["name"].rsplit(" (", 1)[0] if DISC.fullmatch(os.path.basename(d)) else i["name"], "year": i["year"],
+                    "same": (plain(i["artist"]), i["album"].casefold()), "alt": edition(top, i)})
+    twins = collections.Counter(x["same"] for x in out if x["same"][1])
+    for x in out:      # два издания с одинаковым названием различаем по именам папок
+        alt = x.pop("alt")
+        x["name"] = alt if twins[x.pop("same")] > 1 else x["name"]
+    TRACKS.clear()
+    TRACKS.update(seen)
+    EXTRA.update(list=out, split=split)
+
+
+def folder_tracks(path):
+    """Песни альбома-папки по порядку, с CD1, CD2 и образами, разрезанными по CUE."""
+    root, out = os.path.realpath(MUSIC), []
+    order = lambda n: [int(x) if x.isdigit() else x.casefold() for x in re.split(r"(\d+)", n)]
+    for at, dirs, names_ in os.walk(path):
+        dirs[:] = sorted((d for d in dirs if not hidden(d)), key=order)
+        rel = os.path.relpath(at, root)
+        cue = sorted(k for k in TRACKS if "::track" in k and os.path.dirname(k.split("::track")[0]) == rel)
+        fs = [os.path.join(rel, f) for f in sorted(names_, key=order) if f.lower().endswith(SOUND) and not hidden(f)]
+        items = [f for f in fs if f in TRACKS] or cue or fs
+        items = fs if any(f in TRACKS for f in fs) else items
+        for f in items:
+            k = TRACKS.get(f) or {}
+            out.append({"path": f, "name": k.get("name") or re.sub(r"^\d+[\s.\-_]+(?=\S)", "", os.path.splitext(os.path.basename(f))[0]),
+                        "by": k.get("by", ""), "uri": k.get("uri", ""), "n": k.get("n", 0), "duration": k.get("duration", 0), "fmt": k.get("fmt"),
+                        "disc": os.path.basename(rel) if at != path else ""})
+        if len(out) > 1000:
+            break
+    return out
 
 
 def extra_watch():
@@ -795,36 +866,126 @@ def names(d):
     return list(dict.fromkeys(out))
 
 
-def search_cover(artist, album):
-    """Ищет альбом в iTunes и Deezer. Берёт картинку, только если совпали и исполнитель, и название."""
-    q = urllib.parse.quote_plus(re.sub(r"[\[({][^\])}]*[\])}]", " ", f"{artist} {album}").strip())
-    for shop in ("fr", "us"):
+EDITION = re.compile(r"(?i)[\[({]((?:[^\])}]*?\b(?:remaster(?:ed)?|ремастер|deluxe|edition|version|expanded|anniversary|bonus|reissue|mono|stereo|explicit|special|limited|"
+                     r"records|flac|dsd|sacd|vinyl|lp|cd|web|japan\w*|hi-?res|mfsl|издание|dis[ck]\s*\d+|cd\s*\d+|диск\s*\d+)\b[^\])}]*)|[\d\s,./-]+)[\])}]")
+
+
+def titles(artist, album):
+    """Что искать: сначала полное название, без пометок об издании, и лишь потом без всего, что в скобках.
+    «Gorillaz (G-Sides)» без скобок стало бы альбомом «Gorillaz», поэтому совпадения с именем группы не берём."""
+    full = " ".join(re.sub(r"[\[\](){}]", " ", EDITION.sub(" ", album)).split()) or album
+    bare = " ".join(re.sub(r"[\[({][^\])}]*[\])}]", " ", album).split())
+    return [full] + ([bare] if bare and plain(bare) != plain(full) and plain(bare) != plain(artist) else [])
+
+
+def shop_covers(q):
+    """Альбомы из iTunes и Deezer по запросу: исполнитель, название, год, картинка."""
+    q = urllib.parse.quote_plus(q)
+    for n, shop in enumerate(("fr", "us")):
+        if n:
+            time.sleep(3)      # iTunes разрешает около 20 запросов в минуту
         for x in json.loads(web(f"https://itunes.apple.com/search?term={q}&entity=album&limit=15&country={shop}")).get("results", []):
-            if alike(x.get("artistName"), artist) and alike(x.get("collectionName"), album) and x.get("artworkUrl100"):
-                return re.sub(r"/100x100bb(\.\w+)$", r"/1000x1000bb\1", x["artworkUrl100"])
-        time.sleep(3)      # iTunes разрешает около 20 запросов в минуту
+            if x.get("artworkUrl100"):
+                yield x.get("artistName"), x.get("collectionName"), str(x.get("releaseDate") or "")[:4], re.sub(r"/100x100bb(\.\w+)$", r"/1000x1000bb\1", x["artworkUrl100"])
     for x in json.loads(web(f"https://api.deezer.com/search/album?limit=15&q={q}")).get("data", []):
-        if alike(x.get("artist", {}).get("name"), artist) and alike(x.get("title"), album) and x.get("cover_xl"):
-            return x["cover_xl"]
-    clean = lambda t: re.sub(r'["\\\\]', " ", re.sub(r"[\[({][^\])}]*[\])}]", " ", t)).strip()
-    mb = urllib.parse.quote_plus(f'releasegroup:"{clean(album)}" AND artist:"{clean(artist)}"')
+        if x.get("cover_xl"):
+            yield x.get("artist", {}).get("name"), x.get("title"), "", x["cover_xl"]
+
+
+def mb_covers(artist, album):
+    clean = lambda t: re.sub(r'["\\\\]', " ", t).strip()
+    mb = urllib.parse.quote_plus(f'releasegroup:"{clean(album)}"' + (f' AND artist:"{clean(artist)}"' if artist else ""))
     got = b"{}"
     for wait in (2, 4, 8, 0):      # MusicBrainz часто отвечает «занят», тогда спрашиваем ещё
         try:
-            got = web(f"https://musicbrainz.org/ws/2/release-group?fmt=json&limit=5&query={mb}")
+            got = web(f"https://musicbrainz.org/ws/2/release-group?fmt=json&limit=6&query={mb}")
             break
         except urllib.error.HTTPError:
             time.sleep(wait)
     for x in json.loads(got).get("release-groups", []):
-        if alike(x.get("title"), album) and any(alike(c.get("name"), artist) for c in x.get("artist-credit", []) if isinstance(c, dict)):
-            url = f"https://coverartarchive.org/release-group/{x['id']}/front-500"
-            time.sleep(1)      # MusicBrainz просит не чаще раза в секунду
-            try:
-                web(url)
+        yield ", ".join(c.get("name", "") for c in x.get("artist-credit", []) if isinstance(c, dict)), x.get("title"), str(x.get("first-release-date") or "")[:4], \
+            f"https://coverartarchive.org/release-group/{x['id']}/front-500"
+
+
+def search_cover(artist, album):
+    """Обложка в iTunes, Deezer, MusicBrainz. Берём, только если совпали и исполнитель, и название."""
+    for title in titles(artist, album):
+        for who, name, _, url in shop_covers(f"{artist} {title}"):
+            if alike(who, artist) and alike(name, title):
                 return url
-            except urllib.error.HTTPError:
-                continue
+        for who, name, _, url in mb_covers(artist, title):
+            if alike(who, artist) and alike(name, title):
+                time.sleep(1)      # MusicBrainz просит не чаще раза в секунду
+                try:
+                    web(url)
+                    return url
+                except urllib.error.HTTPError:
+                    continue
     return None
+
+
+PICKS = collections.OrderedDict()      # картинки, показанные для выбора: номер -> адрес или файл
+
+
+def cover_home(rel):
+    """Папка альбома, к которой относится выбранная вручную обложка."""
+    path = in_music(rel.split("::track")[0])
+    if not path:
+        return None
+    path = path if os.path.isdir(path) else os.path.dirname(path)
+    root = os.path.realpath(MUSIC)
+    return os.path.join(root, top_dir(os.path.relpath(path, root))) if path != root else None
+
+
+def picked(rel):
+    d = cover_home(rel)
+    f = found_name(d) + ".pick" if d else ""
+    return f if f and os.path.exists(f) else None
+
+
+def from_shops(url):
+    h = urllib.parse.urlsplit(url).hostname or ""
+    return url.startswith("https://") and (h.endswith((".mzstatic.com", ".dzcdn.net")) or h == "coverartarchive.org")
+
+
+def cover_choices(rel, q):
+    """Все картинки, что лежат рядом с альбомом, и то, что нашлось в интернете."""
+    d, out = cover_home(rel), []
+    if not d:
+        raise MAError("Альбом не найден")
+
+    def add(src, label):
+        n = hashlib.sha256(src.encode(errors="surrogateescape")).hexdigest()[:24]
+        if n not in {x["id"] for x in out}:
+            PICKS[n] = src
+            out.append({"id": n, "label": label})
+            while len(PICKS) > 400:
+                PICKS.popitem(last=False)
+    for at, dirs, files in os.walk(d):
+        dirs[:] = sorted(x for x in dirs if not hidden(x))
+        for f in sorted(files):
+            if f.lower().endswith(PICS) and not hidden(f) and len(out) < 24:
+                add(os.path.join(at, f), "Из папки: " + f)
+    snd = next(sound_dirs(d, 1), None)
+    f = snd and next((os.path.join(snd, x) for x in sorted(os.listdir(snd)) if x.lower().endswith(SOUND)), None)
+    try:
+        if f and thumb(f, 160):
+            add(f, "Внутри файла")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    i = dir_info(snd or d)
+    want = " ".join(q.split())[:120] or f"{i['artist']} {titles(i['artist'], i['name'])[0]}"
+    try:
+        for who, name, year, url in shop_covers(want):
+            add(url, " · ".join(x for x in (who, name, year) if x))
+    except (OSError, ValueError):
+        pass
+    try:
+        for who, name, year, url in mb_covers("" if q else i["artist"], q or titles(i["artist"], i["name"])[0]):
+            add(url, " · ".join(x for x in (who, name, year) if x))
+    except (OSError, ValueError):
+        pass
+    return {"q": want, "list": out[:48], "picked": bool(picked(rel))}
 
 
 WANT = collections.OrderedDict()      # папки, чью обложку сейчас ждут на экране: их ищем первыми
@@ -854,8 +1015,7 @@ def find_cover(d, root):
         if cover(os.path.relpath(d, root), 512):
             return False
         url = next((u for a, b in names(d)[:4] if (u := search_cover(a, b))), None)
-        host = urllib.parse.urlsplit(url or "").hostname or ""
-        if url and url.startswith("https://") and (host.endswith((".mzstatic.com", ".dzcdn.net")) or host == "coverartarchive.org"):
+        if url and from_shops(url):
             data = web(url)
             if data.startswith((b"\xff\xd8", b"\x89PNG")):
                 with open(base + ".tmp", "wb") as f:
@@ -874,6 +1034,15 @@ def find_covers():
     os.makedirs(FOUND, exist_ok=True)
     root = os.path.realpath(MUSIC)
     todo = collections.deque(d for d in sound_dirs(root) if d != root)
+    strict = os.path.join(FOUND, ".strict1")
+    if not os.path.exists(strict):      # прежний поиск отбрасывал всё в скобках: такие обложки ищем заново
+        for d in todo:
+            try:
+                if any(re.search(r"[\[({]", b) and plain(titles(a, b)[0]) != plain(b) or plain(a) == plain(b) and a.casefold() != b.casefold() for a, b in names(d)[:4]):
+                    os.unlink(found_name(d) + ".jpg")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        open(strict, "w").close()
     while todo or WANT:
         try:
             d = WANT.popitem()[0]
@@ -1095,6 +1264,11 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/extra":
             LOOK.set()
             return self.out(200, EXTRA)
+        if u.path == "/api/folder":
+            path = in_music(urllib.parse.parse_qs(u.query, errors="surrogateescape").get("p", [""])[0])
+            if not path or not os.path.isdir(path):
+                return self.out(404, {"error": "Папка не найдена"})
+            return self.out(200, {"tracks": folder_tracks(path), "info": dir_info(next(sound_dirs(path, 1), path))})
         if u.path in ("/stream", "/api/files"):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
             path = in_music(q.get("p", ""))
@@ -1104,7 +1278,7 @@ class H(BaseHTTPRequestHandler):
                 root, got = os.path.realpath(MUSIC), []
                 for at, dirs, files in os.walk(path):
                     dirs.sort()
-                    got += [os.path.relpath(os.path.join(at, f), root) for f in sorted(files) if f.lower().endswith(SOUND) and not f.startswith(".")]
+                    got += [os.path.relpath(os.path.join(at, f), root) for f in sorted(files) if f.lower().endswith(SOUND) and not hidden(f)]
                     if len(got) >= 2000:
                         break
                 return self.out(200, got[:2000])
@@ -1121,7 +1295,8 @@ class H(BaseHTTPRequestHandler):
             try:
                 p = q.get("p", "")
                 p = album_path(q["a"]) if "a" in q else p
-                data = cover(p, int(size))
+                f = picked(p)
+                data = thumb(f, int(size)) if f else cover(p, int(size))
                 if not data and (f := found_path(p)):
                     data = thumb(f, int(size))
             except (OSError, ValueError, KeyError, StopIteration, MAError, subprocess.SubprocessError):
@@ -1134,14 +1309,26 @@ class H(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             return self.engine_img(q["f"], size) if re.fullmatch(r"[0-9a-f]{16,128}", q.get("f", "")) else self.out(404, {"error": "Нет обложки"})
+        if u.path == "/coverpick":
+            src = PICKS.get(urllib.parse.parse_qs(u.query).get("id", [""])[0])
+            try:
+                if src and from_shops(src):
+                    small = re.sub(r"/1000x1000(bb|-0)", r"/300x300\1", src)
+                    data = web(small)
+                    ct = "image/png" if data.startswith(b"\x89PNG") else "image/jpeg" if data.startswith(b"\xff\xd8") else ""
+                else:
+                    data, ct = thumb(src, 512) if src else None, "image/jpeg"
+            except (OSError, subprocess.SubprocessError):
+                data = None
+            return self.out(200, data, ct, Cache_Control="private, max-age=3600") if data and ct else self.out(404, {"error": "Нет картинки"})
         if u.path == "/api/state" and s.get("guest"):
             try:
                 up = bool(own_player()) or True
             except (MAError, OSError):
                 up = False
-            return self.out(200, {"guest": True, "scan": scanning(), "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
+            return self.out(200, {"guest": True, "covers": CONF.get("covers", 0), "scan": scanning(), "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
                                   "name": CONF.get("name", "AudioHub")})
-        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/api/extra")):
+        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/api/extra", "/api/folder")):
             return self.out(404, {"error": "Не найдено"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
@@ -1256,7 +1443,7 @@ class H(BaseHTTPRequestHandler):
             p, up = None, False
         sys_ = ctl("status")
         bt = bt_outputs(sys_)
-        return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(), "scan": scanning(),
+        return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(), "covers": CONF.get("covers", 0), "scan": scanning(),
                 "local": s["local"], "volume_mode": CONF.get("volume_mode", "player"),
                 "outputs": [{**c, "caps": dac_caps(c["card"])} for c in cards() if not c["input"]] + bt, "new_dac": new_dac(bt), "output": first(ETC + "/output"),
                 "ma_password": CONF.get("ma_password"), "ma_port": MA[1], "vf_port": VF_PORT, "screen_port": SCREEN_PORT, "name": CONF.get("name", "AudioHub"),
@@ -1353,6 +1540,33 @@ class H(BaseHTTPRequestHandler):
                 return self.out(400, {"error": "Установка запускается на экране самого устройства"})
             r = ctl(str(b["action"]), **{k: v for k, v in b.items() if k in ("service", "on", "ssid", "password", "share", "user", "kind", "mac")})
             return self.out(200 if r.get("ok") else 502, r)
+        if p in ("/api/covers", "/api/cover"):
+            rel = album_path(str(b["a"])) if b.get("a") else str(b["p"])
+            if p == "/api/covers":
+                return self.out(200, cover_choices(rel, str(b.get("q") or "")))
+            f = found_name(cover_home(rel)) + ".pick"
+            if b.get("id"):
+                src = PICKS[str(b["id"])]
+                data = web(src) if from_shops(src) else thumb(src, 1024)
+                if not data or not data.startswith((b"\xff\xd8", b"\x89PNG")):
+                    return self.out(502, {"error": "Картинка не загрузилась, выберите другую"})
+                os.makedirs(FOUND, exist_ok=True)
+                with open(f + ".tmp", "wb") as o:
+                    o.write(data)
+                os.replace(f + ".tmp", f)
+            elif os.path.exists(f):
+                os.unlink(f)
+            save(covers=int(CONF.get("covers", 0)) + 1)
+            return self.out(200, {"ok": True})
+        if p == "/api/rescan":
+            INFO.clear()
+            for f in glob.glob(os.path.join(FOUND, "*.no2")):
+                os.unlink(f)
+            ma("music/sync", providers=[x["instance_id"] for x in ma("config/providers") if x.get("domain") == "filesystem_local"])
+            SCAN["at"] = 0
+            LOOK.set()
+            WAKE.set()
+            return self.out(200, {"ok": True})
         if p == "/api/guests":
             gs = list(CONF.get("guests") or [])
             if b.get("do") == "add":

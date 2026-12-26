@@ -1,15 +1,17 @@
-mkdir -p /tmp/{m,s,r,e,v}
-cat > /tmp/c.py <<'P'
+cat > /tmp/p.py <<'P'
 import os,sys
-os.environ.update(AUDIOHUB_STATE="/tmp/s",AUDIOHUB_MUSIC="/tmp/m",AUDIOHUB_RUN="/tmp/r",AUDIOHUB_ETC="/tmp/e",AUDIOHUB_VINYL="/tmp/v")
-sys.dont_write_bytecode=True;sys.path.insert(0,"rootfs/opt/audiohub");import server as m
-w=m.web
-def web(u,l=8<<20):
-    if "itunes" in u:return b'{"results":[]}'
-    if "deezer" in u:return b'{"data":[]}'
-    return w(u,l)
-m.web=web;pass
-for a,b in [("Кино","Группа крови"),("Metallica","Ride the Lightning"),("The Cranberries","No Need to Argue"),("Megadeth","Countdown to Extinction (2004 Remaster)"),("Qwzx","Выдумка")]:
-    u=m.search_cover(a,b);d=w(u) if u else b"";print("MB",a,"|",b,"->",bool(u),len(d),d[:3])
+os.makedirs("/tmp/m",exist_ok=True)
+os.environ.update(AUDIOHUB_STATE="/tmp/s",AUDIOHUB_MUSIC="/tmp/m",AUDIOHUB_RUN="/tmp/r");sys.path.insert(0,"rootfs/opt/audiohub");import server as m
+seen={}
+for f in ("shop_covers","mb_covers"):
+    def wrap(g):
+        def h(*a):
+            for x in g(*a): seen[x[3]]=x[:3]; yield x
+        return h
+    setattr(m,f,wrap(getattr(m,f)))
+for a,b in [("Gorillaz","G-Sides"),("Gorillaz","Gorillaz (G-Sides)"),("Gorillaz","G Sides"),("Gorillaz","Gorillaz"),("Gorillaz","Demon Days"),("Metallica","Reload (LP Remastered)"),("The Cranberries","No Need to Argue"),("Pink Floyd","The Wall (Disc 1)"),("Кино","Группа крови")]:
+    try: u=m.search_cover(a,b);print("НАШЁЛ",a,"|",b,"->",seen.get(u),u,flush=True)
+    except Exception as e: print("СБОЙ",a,b,repr(e))
+print("ВЫБОР");[print("  ",x[:3]) for x in m.shop_covers("Gorillaz G-Sides")];[print("   mb",x) for x in m.mb_covers("Gorillaz","G-Sides")]
 P
-python3 /tmp/c.py
+python3 /tmp/p.py
