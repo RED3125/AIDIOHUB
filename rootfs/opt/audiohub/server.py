@@ -726,6 +726,40 @@ def find_covers():
         time.sleep(3)
 
 
+NATIVE = {".mp3": "audio/mpeg", ".flac": "audio/flac", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/ogg"}
+CONVERT = threading.Lock()
+
+
+def in_music(rel):
+    root = os.path.realpath(MUSIC)
+    path = os.path.realpath(os.path.join(root, rel))
+    return path if path.startswith(root + "/") else None
+
+
+def for_browser(path, convert):
+    """Файл для прослушивания в браузере. DSD, APE и подобное сначала превращаем во FLAC и храним недолго."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in NATIVE and not convert:
+        return path, NATIVE[ext]
+    st = os.stat(path)
+    d = os.path.join(STATE, "stream")
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, hashlib.sha256(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode(errors="surrogateescape")).hexdigest() + ".flac")
+    with CONVERT:
+        if not os.path.exists(out):
+            old = sorted((e for e in os.scandir(d)), key=lambda e: e.stat().st_atime)
+            for e in old[:-15]:
+                os.unlink(e.path)
+            r = subprocess.run(["nice", "-n", "10", "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", "file:" + path, "-map", "0:a:0", "-map_metadata", "-1",
+                                "-af", "aresample=48000", "-sample_fmt", "s32", "-c:a", "flac", "-compression_level", "2", "-f", "flac", out + ".tmp"],
+                               stderr=subprocess.DEVNULL, timeout=300)
+            if r.returncode:
+                raise OSError("не читается")
+            os.replace(out + ".tmp", out)
+    os.utime(out)
+    return out, "audio/flac"
+
+
 def album_path(item):
     """Файл одной из песен альбома: обложка лежит рядом с ним, а папка может называться как угодно."""
     for t in ma("music/albums/album_tracks", item_id=item, provider_instance_id_or_domain="library"):
@@ -817,7 +851,7 @@ class H(BaseHTTPRequestHandler):
                 return self.out(302, b"", Location="/", Set_Cookie=self.cookie(new_session(True)))
             return self.out(403, {"error": "Нет доступа"})
         if u.path in ("/", "/index.html"):
-            csp = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+            csp = ("default-src 'self'; media-src 'self' data:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
                    "script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             return self.file("index.html", "text/html; charset=utf-8", Content_Security_Policy=csp)
         if u.path in ("/app.js", "/app.css", "/icon.svg", "/manifest.json"):
@@ -836,6 +870,26 @@ class H(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(u.query).get("s", ["512"])[0]
             size = q if q in ("160", "512", "1024") else "512"
             return self.engine_img(m[1], size)
+        if u.path in ("/stream", "/api/files"):
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
+            path = in_music(q.get("p", ""))
+            if not path:
+                return self.out(404, {"error": "Не найдено"})
+            if u.path == "/api/files":
+                root, got = os.path.realpath(MUSIC), []
+                for at, dirs, files in os.walk(path):
+                    dirs.sort()
+                    got += [os.path.relpath(os.path.join(at, f), root) for f in sorted(files) if f.lower().endswith(SOUND) and not f.startswith(".")]
+                    if len(got) >= 2000:
+                        break
+                return self.out(200, got[:2000])
+            if not os.path.isfile(path) or not path.lower().endswith(SOUND):
+                return self.out(404, {"error": "Не найдено"})
+            try:
+                got = for_browser(path, "t" in q)
+            except (OSError, subprocess.SubprocessError):
+                return self.out(415, {"error": "Файл не читается"})
+            return self.stream(*got)
         if u.path == "/cover":      # своя обложка всегда главнее, найденная движком в интернете (f) запасная
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             size = q["s"] if q.get("s") in ("160", "512", "1024") else "512"
@@ -857,6 +911,34 @@ class H(BaseHTTPRequestHandler):
         self.out(404, {"error": "Не найдено"})
 
     do_HEAD = do_GET
+
+    def stream(self, path, ctype):
+        """Отдаёт файл целиком или частями, как просит браузер при перемотке."""
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            a, b, part = 0, size - 1, re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+            if part and (part[1] or part[2]):
+                a = int(part[1]) if part[1] else max(0, size - int(part[2]))
+                b = min(int(part[2]), size - 1) if part[1] and part[2] else size - 1
+                if a > b:
+                    return self.out(416, b"", Content_Range=f"bytes */{size}")
+            self.send_response(206 if part else 200)
+            for k, v in {"Content-Type": ctype, "Content-Length": b - a + 1, "Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff",
+                         "Cache-Control": "private, max-age=3600", **({"Content-Range": f"bytes {a}-{b}/{size}"} if part else {})}.items():
+                self.send_header(k, str(v))
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            f.seek(a)
+            left = b - a + 1
+            try:
+                while left > 0 and (data := f.read(min(left, 1 << 18))):
+                    self.wfile.write(data)
+                    left -= len(data)
+            except OSError:      # слушатель перемотал или закрыл страницу
+                pass
+            if left:
+                self.close_connection = True
 
     def engine_img(self, image, size):
         try:

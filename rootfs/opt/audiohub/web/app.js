@@ -12,7 +12,7 @@ async function post(path,body={}){
   if(r.status===401&&path!=="/api/login"){boot();throw Error("Нужен вход")}
   if(!r.ok)throw Error(d.error||"Ошибка "+r.status);return d}
 async function get(p){const r=await fetch(p);if(r.status===401){boot();throw Error("Нужен вход")}if(!r.ok)throw Error("Ошибка "+r.status);return r.json()}
-const ma=(command,args={})=>post("/api/ma",{command,args}).then(d=>d.result);
+const ma=(command,args={})=>H()&&/^(player_queues\/|players\/(get|cmd\/))/.test(command)?here(command.split("/").pop(),args):post("/api/ma",{command,args}).then(d=>d.result);
 let tt;const toast=m=>{const t=$("#toast");t.textContent=m;t.classList.add("on");clearTimeout(tt);tt=setTimeout(()=>t.classList.remove("on"),4200)};
 const run=async(f,ok)=>{try{const r=await f();if(ok)toast(ok);return r}catch(e){toast(e.message)}};
 
@@ -25,12 +25,45 @@ const pic=(u,cls="",alt="♪")=>`<img class="art ${cls}" loading="lazy" alt="" d
 const art=(o,s=512,cls="")=>{const u=src(o,s),l=["artist","album","playlist"].includes(o?.media_type)&&o.name.trim()[0]||"♪";return u?pic(u,cls,l):`<div class="art ${cls}" aria-hidden="true">${esc(l)}</div>`};
 document.addEventListener("error",e=>{if(e.target.matches?.("img.art")){const d=document.createElement("div");d.className=e.target.className;if(e.target.dataset.alt==="dir")d.innerHTML=ic("files");else d.textContent=e.target.dataset.alt||"♪";e.target.replaceWith(d)}},true);
 const by=o=>{const t=((o?.artists||[]).map(a=>a.name).join(", "));return typeof t==="string"?t.replace("[unknown]",""):t};
-const items={};let uid=0;const ref=o=>{const k="i"+(++uid);items[k]=o;return k};
+const items={};let uid=0;const ref=o=>{const k="i"+(++uid);items[k]=o;if(o.media_type==="track"&&o.uri)KNOWN[o.uri]=o;return k};
 const sub=o=>o.media_type==="artist"?"Исполнитель":by(o)||(o.media_type==="playlist"?"Плейлист":o.media_type==="radio"?"Радио":o.subtitle||"");
 const tile=o=>`<button class="tile" data-open="${ref(o)}">${art(o,512,o.media_type==="artist"?"round":"")}<b>${esc(o.name)}</b><span>${esc(sub(o))}</span></button>`;
 const track=(o,n,ctx)=>`<button class="tr" data-uri="${esc(o.uri)}" data-play="${ref(o)}" ${ctx?`data-ctx="${ref(ctx)}"`:""}>${n?`<span class="n">${n}</span>`:art(o,160)}<span><b>${esc(o.name)}</b><span class="s">${esc(by(o))}</span></span><time>${o.duration?fmt(o.duration):""}</time></button>`;
 const empty=(t,p,b="")=>`<div class="empty"><b>${t}</b><div class="mut">${p}</div>${b}</div>`;
-const play=(m,extra={})=>run(()=>{if(!S.player)throw Error("Аудиовыход не найден. Проверьте раздел «Устройство».");return ma("player_queues/play_media",{queue_id:S.player,media:m,option:"replace",...extra}).then(()=>setTimeout(tick,500))});
+const play=(m,extra={})=>run(()=>{if(!S.player&&!H())throw Error("Аудиовыход не найден. Проверьте раздел «Устройство».");return ma("player_queues/play_media",{queue_id:S.player,media:m,option:"replace",...extra}).then(()=>setTimeout(tick,500))});
+
+/* ---- слушать здесь: звук в этом телефоне или компьютере, а не в колонках ---- */
+const mem=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){}},A=new Audio(),KNOWN={};
+const HR={on:mem("here")==="1",list:[],i:0,shuffle:false,repeat:"off",conv:false,bad:0,free:false},H=()=>HR.on&&!S.local;
+const SILENT="data:audio/wav;base64,UklGRuwAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YcgAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==";
+document.addEventListener("click",()=>{if(H()&&!HR.free){HR.free=true;if(!A.src){A.src=SILENT;A.play().catch(()=>{})}}},true);
+const hereLoad=(i,conv=false,at=0)=>{const t=HR.list[i];if(!t)return A.pause();HR.i=i;HR.conv=conv||!/\.(mp3|flac|wav|m4a|ogg|opus)$/i.test(t.path);if(HR.conv&&!conv)toast("Готовлю файл для этого устройства…");
+  A.src="/stream?p="+encodeURIComponent(t.path)+(HR.conv?"&t=1":"");if(at)A.currentTime=at;A.play().catch(e=>{if(e.name==="NotAllowedError")toast("Нажмите кнопку воспроизведения")});
+  if("mediaSession" in navigator){const u=src(t,512);navigator.mediaSession.metadata=new MediaMetadata({title:t.name,artist:by(t),album:t.album?.name||"",artwork:u?[{src:u,sizes:"512x512"}]:[]})}
+  setTimeout(tick,60)};
+const hereNext=auto=>{if(auto&&HR.repeat==="one")return hereLoad(HR.i);if(HR.i+1<HR.list.length)return hereLoad(HR.i+1);if(HR.repeat==="all"&&HR.list.length)return hereLoad(0);if(!auto)toast("Очередь закончилась")};
+const herePrev=()=>{if(A.currentTime>5||!HR.i)A.currentTime=0;else hereLoad(HR.i-1)};
+A.onended=()=>{if(H()&&HR.list.length)hereNext(true)};A.onplaying=()=>{HR.bad=0;tick()};A.onpause=()=>tick();
+A.onerror=()=>{if(!H()||!HR.list.length||A.src.startsWith("data:"))return;if(!HR.conv)return hereLoad(HR.i,true);toast(`Не удалось открыть «${HR.list[HR.i].name}»`);if(++HR.bad<3)hereNext(true)};
+if("mediaSession" in navigator)for(const [k,f] of [["play",()=>A.play()],["pause",()=>A.pause()],["nexttrack",()=>hereNext()],["previoustrack",herePrev],["seekto",e=>{A.currentTime=e.seekTime}]])try{navigator.mediaSession.setActionHandler(k,f)}catch(e){}
+const mix=l=>{for(let i=l.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[l[i],l[j]]=[l[j],l[i]]}return l};
+async function hereTracks(m){if(Array.isArray(m))return(await Promise.all(m.map(hereTracks))).flat();
+  const [,pr,t,id]=/^([^:]+):\/\/([^/]+)\/([^]+)$/.exec(m)||[],a={item_id:id,provider_instance_id_or_domain:pr};
+  if(t==="folder")return(await get("/api/files?p="+encodeURIComponent(id))).map(p=>KNOWN[pr+"://track/"+p]||{name:p.split("/").pop().replace(/\.\w+$/,""),provider:pr,item_id:p,uri:pr+"://track/"+p,media_type:"track"});
+  if(t==="album")return ma("music/albums/album_tracks",a);if(t==="playlist")return ma("music/playlists/playlist_tracks",a);if(t==="artist")return ma("music/artists/artist_tracks",a);
+  return[KNOWN[m]||await ma("music/item_by_uri",{uri:m})]}
+const herePath=t=>{const m=(t.provider_mappings||[]).find(x=>x.provider_domain==="filesystem_local"),p=m?m.item_id:String(t.provider||"").startsWith("filesystem_local")?t.item_id:null;return p&&!p.includes("::track")?p:null};
+async function here(c,a){const l=HR.list,t=l[HR.i];switch(c){
+  case"play_media":{const all=await hereTracks(a.media),ok=all.map(x=>({...x,path:herePath(x)})).filter(x=>x.path);if(!ok.length)throw Error(all.length?"На этом устройстве звучит только ваша музыка с диска. Сервисы играют через колонки.":"Здесь нет музыки");
+    ok.forEach((x,n)=>{x.n=n;x.qid="h"+n});let s=a.start_item?Math.max(0,ok.findIndex(x=>x.uri===a.start_item||x.item_id===a.start_item)):0;HR.shuffle=!!a.shuffle;HR.list=a.shuffle?mix(ok):ok;HR.bad=0;return hereLoad(s)}
+  case"play_pause":if(!t)return;return A.paused?A.play():A.pause();case"next":return hereNext();case"previous":return herePrev();case"seek":A.currentTime=a.position;return;
+  case"play_index":return hereLoad(l.findIndex(x=>x.qid===a.index));case"volume_set":A.volume=a.volume_level/100;return;case"repeat":HR.repeat=a.repeat_mode;return;
+  case"shuffle":HR.shuffle=a.shuffle_enabled;HR.list=HR.shuffle?[...l.slice(0,HR.i+1),...mix(l.slice(HR.i+1))]:[...l].sort((x,y)=>x.n-y.n);if(t)HR.i=HR.list.indexOf(t);return;
+  case"items":return l.slice(a.offset,a.offset+a.limit).map(x=>({queue_item_id:x.qid,name:x.name,duration:x.duration,media_item:x}));
+  default:return"player_id"in a?{player_id:"here",volume_level:Math.round(A.volume*100)}:{queue_id:"here",state:t&&!A.paused?"playing":"paused",elapsed_time:A.currentTime||0,items:l.length,current_index:HR.i,shuffle_enabled:HR.shuffle,repeat_mode:HR.repeat,
+    current_item:t?{queue_item_id:t.qid,name:t.name,duration:t.duration||(isFinite(A.duration)?A.duration:0),media_item:t}:null}}}
+function hereBtn(){const b=$("#here");b.hidden=!!S.local||$("#app").hidden;b.setAttribute("aria-pressed",H());b.innerHTML=`${ic("vol")}<span>${H()?"Звук: здесь":"Звук: колонки"}</span>`}
+function hereToggle(){HR.on=!HR.on;mem("here",HR.on?"1":"0");if(HR.on){HR.free=true;if(!HR.list.length){A.src=SILENT;A.play().catch(()=>{})}}else A.pause();Q=PL=null;nowKey=qKey="";hereBtn();toast(HR.on?"Теперь музыка играет на этом устройстве":"Теперь музыка играет через колонки");tick()}
 
 /* ---- навигация ---- */
 const NAV=[["home","Главная","home"],["lib","Медиатека","lib"],["radio","Радио","radio",1],["files","Папки","files",1],["search","Поиск","search"],["services","Сервисы","svc",1],["roon","Roon","roon",1],["rip","Оцифровка","disc"],["device","Устройство","dev"]];
@@ -79,7 +112,7 @@ let FS="",FILES=[];const VIEWS={
     if(!FS)FS=(await ma("config/providers")).find(c=>c.domain==="filesystem_local")?.instance_id;if(!FS)throw Error("Движок ещё настраивается, попробуйте через минуту");
     const root=FS+"://",at=p||root,rel=at.slice(root.length),parts=rel?rel.split("/"):[],l=(await ma("music/browse",{path:at,limit:0})).filter(x=>x.name!=="..");
     const file=x=>((x.provider_mappings||[]).find(m=>m.provider_instance===FS)?.item_id||x.item_id||x.name).split("/").pop(),nm=new Intl.Collator("ru",{numeric:true}).compare;
-    const dirs=l.filter(x=>x.media_type==="folder").sort((a,b)=>nm(a.name,b.name)),tr=l.filter(x=>x.media_type!=="folder").sort((a,b)=>nm(file(a),file(b)));FILES=tr.map(x=>x.uri);
+    const dirs=l.filter(x=>x.media_type==="folder").sort((a,b)=>nm(a.name,b.name)),tr=l.filter(x=>x.media_type!=="folder").sort((a,b)=>nm(file(a),file(b)));FILES=tr.map(x=>(KNOWN[x.uri]=x).uri);
     const crumbs=[["Все папки",root],...parts.map((n,i)=>[n==="USB"&&!i?"Диски":n,root+parts.slice(0,i+1).join("/")])];
     return h1(esc(parts.length?crumbs.at(-1)[0]:"Папки"))+`<div class="acts" style="margin:0 0 18px">${crumbs.slice(0,-1).map(([n,u])=>`<button class="btn" data-go="files" data-arg="${esc(u)}">${esc(n)}</button>`).join("")}${parts.length&&(tr.length||dirs.length)&&!(parts.length===1&&parts[0]==="USB")?`<button class="btn p" data-folder="${esc(FS+"://folder/"+rel)}">${ic("play")}Играть всю папку</button>`:""}</div>`
       +dirs.map(d=>`<button class="tr" data-go="files" data-arg="${esc(d.path)}">${pic(cov(d.path.slice(root.length),160),"dir","dir")}<span><b>${esc(!parts.length&&d.name==="USB"?"Диски":d.name)}</b><span class="s">Папка</span></span><time>›</time></button>`).join("")
@@ -151,11 +184,11 @@ function quality(){const sd=Q?.current_item?.streamdetails;if(!sd)return[];const
   if(out?.fidelity.bit_perfect&&S.volume_mode==="fixed")o.push(["Бит-в-бит","ok"]);return o}
 const chips=()=>quality().map(([t,c])=>`<span class="badge ${c||""}">${esc(t)}</span>`).join("");
 const ctl=()=>{const p=Q?.state==="playing";return `<button class="x" data-q="shuffle" aria-label="Перемешать" aria-pressed="${!!Q?.shuffle_enabled}">${ic("shuf")}</button><button class="x" data-q="previous" aria-label="Назад">${ic("prev")}</button><button class="big" data-q="play_pause" aria-label="${p?"Пауза":"Играть"}">${ic(p?"pause":"play")}</button><button data-q="next" aria-label="Дальше">${ic("next")}</button><button class="x" data-q="repeat" aria-label="Повтор: ${{off:"выключен",one:"один трек",all:"все"}[Q?.repeat_mode]||"выключен"}" aria-pressed="${!!Q&&Q.repeat_mode!=="off"}">${ic("rep")}</button>`};
-const vol=()=>S.volume_mode==="fixed"?`<span class="mut" style="font-size:13px;white-space:nowrap">Громкость на усилителе</span>`:`${ic("vol")}<input type="range" data-vol min="0" max="100" aria-label="Громкость" value="${PL?.volume_level??0}" style="--p:${PL?.volume_level??0}%">`;
+const vol=()=>S.volume_mode==="fixed"&&!H()?`<span class="mut" style="font-size:13px;white-space:nowrap">Громкость на усилителе</span>`:`${ic("vol")}<input type="range" data-vol min="0" max="100" aria-label="Громкость" value="${PL?.volume_level??0}" style="--p:${PL?.volume_level??0}%">`;
 const seek=o=>`<input type="range" data-seek min="0" max="${Math.round(o?.duration||0)}" value="0" ${o?.duration?"":"disabled"} aria-label="Перемотка">`;
 function paint(){const o=nowO(),key=JSON.stringify([o?.duration,o?.uri,o?.name,src(o,160),Q?.state,Q?.shuffle_enabled,Q?.repeat_mode,S.volume_mode,chips(),S.engine]);
   if(key!==nowKey){nowKey=key;
-    $("#bar").innerHTML=`<button class="what" data-act="now" ${o?"":"disabled"}>${art(o||{name:"♪"},160)}<div><b>${esc(o?.name||(S.engine?(S.player?"Ничего не играет":"Аудиовыход не выбран"):"Музыкальный движок запускается"))}</b><span class="s">${esc(o?by(o):S.engine?S.player?"Выберите альбом или станцию":"Откройте раздел «Устройство»":"Обычно это до минуты")}</span></div></button><div class="mid"><div class="ctl">${ctl()}</div><div class="tl"><span class="t0"></span>${seek(o)}<span class="t1"></span></div></div><div class="right">${chips()}<div class="right" style="width:150px;flex:none">${vol()}</div></div>`;
+    $("#bar").innerHTML=`<button class="what" data-act="now" ${o?"":"disabled"}>${art(o||{name:"♪"},160)}<div><b>${esc(o?.name||(S.engine?(S.player||H()?"Ничего не играет":"Аудиовыход не выбран"):"Музыкальный движок запускается"))}</b><span class="s">${esc(o?by(o):S.engine?S.player||H()?"Выберите альбом или станцию":"Откройте раздел «Устройство»":"Обычно это до минуты")}</span></div></button><div class="mid"><div class="ctl">${ctl()}</div><div class="tl"><span class="t0"></span>${seek(o)}<span class="t1"></span></div></div><div class="right">${chips()}<div class="right" style="width:150px;flex:none">${vol()}</div></div>`;
     const n=$("#now"),i=src(o,160);n.classList.toggle("paused",Q?.state!=="playing");
     if(o){const q=n.querySelector(".q")?.innerHTML||"",st=n.querySelector(".q")?.scrollTop||0;n.innerHTML=`<div class="bg" ${i?`style="background-image:url(${esc(i)})"`:""}></div><button class="close" data-act="now" aria-label="Свернуть">${ic("down")}</button><div class="in"><div class="left">${art(o,1024)}<h1>${esc(o.name)}</h1><div class="by">${esc([by(o),o.album?.name].filter(Boolean).join(" · "))}</div><div style="margin-top:14px">${seek(o)}</div><div class="time"><span class="t0"></span><span class="t1"></span></div><div class="ctl">${ctl()}</div><div class="vol">${vol()}</div><div class="chips">${chips()}</div></div><div class="q">${q}</div></div>`;n.querySelector(".q").scrollTop=st}}
   document.querySelectorAll(".tr[data-uri]").forEach(e=>e.classList.toggle("on",!!o&&e.dataset.uri===o.uri));
@@ -169,7 +202,7 @@ async function queue(){if(!Q||!$("#now.open"))return;const k=[Q.queue_id,Q.items
 let ticking=false,n=0;
 async function tick(){if(ticking||document.hidden||$("#app").hidden)return;ticking=true;
   try{if(n++%4===0||!S.player){const was=S.live+S.name;S=await get("/api/state");if(was!==S.live+S.name)nav();if(S.engine)await services();const nd=S.new_dac?.id||"";if(nd&&nd!==dacSeen)toast(`Найден ЦАП ${S.new_dac.name}. Выберите его в разделе «Устройство»`);dacSeen=nd}
-    if(S.player){[Q,PL]=await Promise.all([ma("player_queues/get",{queue_id:S.player}),ma("players/get",{player_id:S.player})]);if(Q)Q.at=Q.elapsed_time_last_updated||Date.now()/1000}else Q=PL=null;
+    hereBtn();if(S.player||H()){[Q,PL]=await Promise.all([ma("player_queues/get",{queue_id:S.player}),ma("players/get",{player_id:S.player})]);if(Q)Q.at=Q.elapsed_time_last_updated||Date.now()/1000}else Q=PL=null;
     paint();await queue()}catch(e){}finally{ticking=false}}
 setInterval(tick,1500);document.addEventListener("visibilitychange",tick);
 
@@ -220,6 +253,7 @@ const refresh=async()=>{n=0;await tick();if(route[0]==="device")render()};
 document.addEventListener("click",async e=>{const b=e.target.closest("button");if(!b)return;const d=b.dataset;
   if("x"in d)return dlg.close();
   if(d.go)return go(d.go,...(d.arg?[d.arg]:[]),...(d.tab?[d.tab]:[]));
+  if(b.id==="here")return hereToggle();
   if(d.act)return ACT[d.act]?.();
   if(d.open){const o=items[d.open];return["album","artist","playlist"].includes(o.media_type)?go("open",d.open):play(o.uri)}
   if(d.play){const o=items[d.play],c=items[d.ctx];return c?play(c.uri,{start_item:c.media_type==="playlist"?o.uri:o.item_id,shuffle:false}):play(o.uri,d.shuffle?{shuffle:true}:{})}
