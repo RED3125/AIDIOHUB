@@ -8,7 +8,7 @@ def web(u,l=8<<20):
     if "itunes" in u:return b'{"results":[]}'
     if "deezer" in u:return b'{"data":[]}'
     return w(u,l)
-m.web=web;m.time.sleep=lambda s,o=m.time.sleep:o(min(s,1.2))
+m.web=web;pass
 for a,b in [("Кино","Группа крови"),("Metallica","Ride the Lightning"),("The Cranberries","No Need to Argue"),("Megadeth","Countdown to Extinction (2004 Remaster)"),("Qwzx","Выдумка")]:
     u=m.search_cover(a,b);d=w(u) if u else b"";print("MB",a,"|",b,"->",bool(u),len(d),d[:3])
 P

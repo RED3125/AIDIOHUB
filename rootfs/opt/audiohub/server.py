@@ -808,7 +808,14 @@ def search_cover(artist, album):
             return x["cover_xl"]
     clean = lambda t: re.sub(r'["\\\\]', " ", re.sub(r"[\[({][^\])}]*[\])}]", " ", t)).strip()
     mb = urllib.parse.quote_plus(f'releasegroup:"{clean(album)}" AND artist:"{clean(artist)}"')
-    for x in json.loads(web(f"https://musicbrainz.org/ws/2/release-group?fmt=json&limit=5&query={mb}")).get("release-groups", []):
+    got = b"{}"
+    for wait in (2, 4, 8, 0):      # MusicBrainz часто отвечает «занят», тогда спрашиваем ещё
+        try:
+            got = web(f"https://musicbrainz.org/ws/2/release-group?fmt=json&limit=5&query={mb}")
+            break
+        except urllib.error.HTTPError:
+            time.sleep(wait)
+    for x in json.loads(got).get("release-groups", []):
         if alike(x.get("title"), album) and any(alike(c.get("name"), artist) for c in x.get("artist-credit", []) if isinstance(c, dict)):
             url = f"https://coverartarchive.org/release-group/{x['id']}/front-500"
             time.sleep(1)      # MusicBrainz просит не чаще раза в секунду
