@@ -497,6 +497,113 @@ def usb_watch():
             pass
 
 
+def music_print():
+    """Отпечаток своей папки с музыкой: число файлов, размеры и даты. Диски и сетевые папки сюда не входят."""
+    n = size = last = 0
+    for root, dirs, files in os.walk(MUSIC):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.ismount(os.path.join(root, d))
+                   and not (root == MUSIC and d == "USB")]
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(root, f))
+            except OSError:
+                continue
+            n, size, last = n + 1, size + st.st_size, max(last, st.st_mtime_ns)
+    return n, size, last
+
+
+def music_watch():
+    """Музыку скопировали по сети или удалили: когда копирование затихло, просим движок перечитать папку."""
+    done = CONF.get("music_print")
+    old = None
+    while True:
+        now = list(music_print())
+        if now == old and now != done:
+            try:
+                ma("music/sync")
+                save(music_print=now)
+                done = now
+            except (MAError, OSError):
+                pass
+        old = now
+        time.sleep(45)
+
+
+PICS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+SOUND = (".flac", ".mp3", ".m4a", ".dsf", ".dff", ".wav", ".aiff", ".aif", ".ape", ".wv", ".ogg", ".opus", ".wma", ".tta", ".mka")
+COVERS = collections.OrderedDict()
+COVER_SLOTS = threading.BoundedSemaphore(3)
+
+
+def cover_rank(name):
+    n = name.lower()
+    stem = n.rsplit(".", 1)[0]
+    if stem in ("cover", "folder", "front"):
+        return 0
+    if any(w in n for w in ("back", "inlay", "inside", "booklet", "disc", "matrix", "tray", "зад", "буклет")) or re.search(r"\bcd\b", stem):
+        return 3
+    return 1 if any(w in n for w in ("front", "cover", "folder", "album", "облож")) else 2
+
+
+def cover_in(d, depth=0):
+    """Картинка папки, иначе файл, внутри которого может быть обложка, иначе то же в подпапках."""
+    try:
+        ls = sorted((e for e in os.scandir(d) if not e.name.startswith(".")), key=lambda e: e.name.lower())
+        files = [e for e in ls if e.is_file()]
+        dirs = [e for e in ls if e.is_dir()]
+    except OSError:
+        return None
+    pics = sorted((e for e in files if e.name.lower().endswith(PICS)), key=lambda e: cover_rank(e.name))
+    if pics:
+        return pics[0].path
+    for e in dirs:
+        if re.fullmatch(r"(?i)(cover|scan|artwork|art|image|picture|front|облож|скан).{0,3}", e.name):
+            got = cover_in(e.path, 9)
+            if got and got.lower().endswith(PICS):
+                return got
+    snd = next((e.path for e in files if e.name.lower().endswith(SOUND)), None)
+    if snd or depth >= 2:
+        return snd
+    return next((g for g in (cover_in(e.path, depth + 1) for e in dirs[:3]) if g), None)
+
+
+def cover(rel, size):
+    """Обложка папки или файла из медиатеки, уменьшенная. None, если её нет."""
+    root = os.path.realpath(MUSIC)
+    path = os.path.realpath(os.path.join(root, rel))
+    if path == root or not path.startswith(root + "/"):
+        return None
+    if not os.path.exists(path):
+        return None
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    src = cover_in(path) if d == path else cover_in(d, 9)
+    if not (src or "").lower().endswith(PICS):
+        src = src if d == path else path
+        if d != root and re.match(r"(?i)(cd|disc|disk|диск)", os.path.basename(d)):      # папка «CD1» внутри альбома
+            up = cover_in(os.path.dirname(d), 9) or ""
+            src = up if up.lower().endswith(PICS) else src
+    src = src and os.path.realpath(src)
+    if not src or not src.startswith(root + "/"):
+        return None
+    st = os.stat(src)
+    key = (src, st.st_mtime_ns, st.st_size, size)
+    with LOCK:
+        if key in COVERS:
+            COVERS.move_to_end(key)
+            return COVERS[key]
+    with COVER_SLOTS:
+        # Картинку разбирает отдельный процесс: повреждённый файл не заденет сам AudioHub.
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "file:" + src, "-an", "-map", "0:v:0", "-frames:v", "1", "-vf",
+                            f"scale='min({size},iw)':'min({size},ih)':force_original_aspect_ratio=decrease,format=yuvj420p",
+                            "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"], capture_output=True, timeout=25)
+    data = r.stdout if r.returncode == 0 and r.stdout.startswith(b"\xff\xd8") else None
+    with LOCK:
+        COVERS[key] = data
+        while len(COVERS) > 600:
+            COVERS.popitem(last=False)
+    return data
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "AudioHub"
@@ -569,6 +676,20 @@ class H(BaseHTTPRequestHandler):
                 return self.out(404, {"error": "Нет обложки"})
             return self.out(200, data, ct, Cache_Control="private, max-age=604800",
                             Content_Security_Policy="sandbox; default-src 'none'")
+        if u.path == "/cover":
+            q = urllib.parse.parse_qs(u.query)
+            try:
+                p = q.get("p", [""])[0]
+                if q.get("a"):      # альбом: ищем обложку рядом с его песней, имя папки может быть любым
+                    ts = ma("music/albums/album_tracks", item_id=q["a"][0], provider_instance_id_or_domain="library")
+                    p = next(m["item_id"] for t in ts for m in t.get("provider_mappings", []) if m["provider_domain"] == "filesystem_local")
+                    p = p.split("::track")[0]
+                data = cover(p, 160 if q.get("s") == ["160"] else 1024 if q.get("s") == ["1024"] else 512)
+            except (OSError, ValueError, KeyError, StopIteration, MAError, subprocess.SubprocessError):
+                data = None
+            if not data:
+                return self.out(404, {"error": "Нет обложки"})
+            return self.out(200, data, "image/jpeg", Cache_Control="private, max-age=86400")
         if u.path == "/api/state":
             return self.out(200, self.state(s))
         if u.path == "/api/job":
@@ -826,6 +947,7 @@ def main():
             pass
     threading.Thread(target=provision, daemon=True).start()
     threading.Thread(target=usb_watch, daemon=True).start()
+    threading.Thread(target=music_watch, daemon=True).start()
     threading.Thread(target=dac_watch, daemon=True).start()
     threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
     threading.Thread(target=Server(("", SCREEN_PORT), ScreenProxy).serve_forever, daemon=True).start()

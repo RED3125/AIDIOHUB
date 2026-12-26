@@ -1,0 +1,3 @@
+{
+  "AutoLaunchProtocolsFromOrigins": [{"protocol": "roon", "allowed_origins": ["https://account.roon.app"]}]
+}

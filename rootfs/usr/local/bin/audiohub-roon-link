@@ -1,0 +1,14 @@
+#!/bin/bash
+# Возврат из браузера в Roon после входа: ссылку roon:// отдаём той же копии Wine, где открыт Roon.
+set -u
+case "${1:-}" in roon:*|roon-*) ;; *) exit 2 ;; esac
+export WINEPREFIX=$HOME/my_roon_instance WINEFSYNC=1 WINEDEBUG=-all
+exe=$(find "$WINEPREFIX/drive_c/users" -path '*/Roon/Application/Roon.exe' 2>/dev/null | head -1)
+[ -n "$exe" ] || exit 1
+if wine reg query "HKCR\\${1%%:*}\\shell\\open\\command" >/dev/null 2>&1; then wine start "$1"; else wine "$exe" "$1" & fi >/dev/null 2>&1
+sleep 3
+# Окно входа больше не нужно: закрываем этот браузер, экран AudioHub работает в другом профиле.
+pid=$(readlink "$HOME/.config/chromium/SingletonLock" 2>/dev/null); pid=${pid##*-}
+case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null ;; esac
+wmctrl -x -R roon.exe 2>/dev/null
+exit 0
