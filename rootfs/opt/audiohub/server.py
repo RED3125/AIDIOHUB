@@ -843,34 +843,51 @@ def cover_watch():
         WAKE.wait(180)
 
 
-# Гости: только слушают на своём устройстве. Ни настроек, ни колонок, ни пароля.
-GUEST_LIVE = {}      # соединения гостей со звуком: при отзыве ссылки рвём сразу
+# Гости слушают на своём устройстве только музыку с дисков владельца. Сервисы, колонки, настройки и пароль им недоступны.
 GUEST_PORT = int(E("AUDIOHUB_GUEST_PORT", "8092"))
-GUEST_READ = re.compile(r"music/(search|browse|item_by_uri|recommendations(/items)?|(albums|artists|tracks|playlists|radios)/(library_items|get)|"
-                        r"albums/album_tracks|playlists/playlist_tracks|artists/(artist_albums|artist_tracks|top_tracks))")
-GUEST_PLAY = {"player_queues/" + c for c in ("get", "items", "play_media", "play_index", "play_pause", "next", "previous", "seek", "shuffle", "repeat", "stop")} | {
-    "players/get", "players/cmd/volume_set"}
-GUEST_ARGS = {"queue_id", "player_id", "media", "option", "start_item", "shuffle", "position", "index", "limit", "offset", "shuffle_enabled", "repeat_mode", "volume_level"}
+GUEST_LISTS = {f"music/{k}/library_items" for k in ("albums", "artists", "tracks", "playlists")}
+GUEST_ITEMS = {"music/albums/album_tracks", "music/playlists/playlist_tracks", "music/artists/artist_albums", "music/artists/artist_tracks",
+               "music/artists/top_tracks", "music/albums/get", "music/artists/get", "music/tracks/get"}
 
 
 def guest_by(token):
     return next((g for g in CONF.get("guests") or [] if token and hmac.compare_digest(g["token"].encode(), token.encode())), None)
 
 
+def on_disk(x):
+    return str(x.get("provider", "")).startswith("filesystem_local") or any(
+        m.get("provider_domain") == "filesystem_local" for m in x.get("provider_mappings") or [])
+
+
 def guest_ma(c, a):
-    """Команды движку от гостя: чтение музыки и управление только своим браузером."""
+    """Что гость может спросить у движка: только чтение и только то, что лежит на дисках."""
+    if c == "music/recommendations":      # подборки приходят от сервисов
+        return []
+    disks = [{k: p.get(k) for k in ("type", "domain", "instance_id", "enabled", "name", "default_name")}
+             for p in ma("config/providers") if p.get("domain") == "filesystem_local"]
+    ids = [p["instance_id"] for p in disks]
     if c == "config/providers":
-        return [{k: p.get(k) for k in ("type", "domain", "instance_id", "enabled", "name", "default_name")} for p in ma(c) if p.get("type") == "music"]
-    if GUEST_READ.fullmatch(c):
-        return ma(c, **a)
-    own = [p for p in ma("players/all") if p.get("provider") == "sendspin" and str(p.get("name", "")).startswith("Гость ")]
-    if c == "players/all":
-        return own
-    if c in GUEST_PLAY:
-        a = {k: v for k, v in a.items() if k in GUEST_ARGS}
-        ids = [a[k] for k in ("queue_id", "player_id") if k in a]
-        if len(ids) == 1 and ids[0] in {p["player_id"] for p in own}:
-            return ma(c, **a)
+        return disks
+    if not ids:
+        raise MAError("Медиатека ещё настраивается")
+    if c in GUEST_LISTS:
+        a = {k: a[k] for k in ("limit", "offset", "order_by", "search") if k in a}
+        return [x for x in ma(c, provider=ids, **a) if on_disk(x)]
+    if c in GUEST_ITEMS and (a.get("provider_instance_id_or_domain") == "library" or a.get("provider_instance_id_or_domain") in ids):
+        got = ma(c, item_id=str(a["item_id"]), provider_instance_id_or_domain=a["provider_instance_id_or_domain"])
+        if isinstance(got, list):
+            return [x for x in got if on_disk(x)]
+        if on_disk(got):
+            return got
+    if c == "music/search":
+        got = ma(c, search_query=str(a["search_query"])[:200], limit=25, providers=["library"])
+        return {k: [x for x in got.get(k) or [] if on_disk(x)] for k in ("artists", "albums", "tracks", "playlists")}
+    if c == "music/browse" and str(a.get("path", "")).split("://")[0] in ids:
+        return [x for x in ma(c, path=a["path"], limit=0) if on_disk(x) or x.get("name") == ".."]
+    if c == "music/item_by_uri" and str(a.get("uri", "")).split("://")[0] in ["library", *ids]:
+        got = ma(c, uri=a["uri"])
+        if on_disk(got):
+            return got
     raise PermissionError(c)
 
 
@@ -951,7 +968,7 @@ class H(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(u.query).get("s", ["512"])[0]
             size = q if q in ("160", "512", "1024") else "512"
             return self.engine_img(m[1], size)
-        if u.path == "/live":
+        if u.path == "/live" and not s.get("guest"):
             return self.live()
         if u.path in ("/stream", "/api/files"):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
@@ -999,7 +1016,7 @@ class H(BaseHTTPRequestHandler):
                 up = False
             return self.out(200, {"guest": True, "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
                                   "name": CONF.get("name", "AudioHub")})
-        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/live")):
+        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files")):
             return self.out(404, {"error": "Не найдено"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
@@ -1042,8 +1059,6 @@ class H(BaseHTTPRequestHandler):
             self.connection.settimeout(None)
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.wfile.write(head)
-            who = (self.session() or {}).get("id")
-            GUEST_LIVE[up] = who
 
             def pump():
                 try:
@@ -1061,7 +1076,6 @@ class H(BaseHTTPRequestHandler):
                     self.wfile.write(d)
             except (OSError, ValueError):
                 pass
-            GUEST_LIVE.pop(up, None)
             try:
                 self.connection.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -1225,11 +1239,6 @@ class H(BaseHTTPRequestHandler):
             elif b.get("do") == "del":
                 gs = [g for g in gs if g["id"] != b.get("id")]
                 save(guests=gs)
-                for up in [u for u, who in list(GUEST_LIVE.items()) if who and who == b.get("id")]:
-                    try:
-                        up.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
             return self.out(200, {"guests": gs})
         if p == "/api/usb/copy":
             usb_copy(str(b["name"]))
