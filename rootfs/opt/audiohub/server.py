@@ -4,7 +4,7 @@
 Работает без прав root. Всё привилегированное делает audiohub-ctl через unix-сокет.
 """
 import array, collections, difflib, glob, hashlib, hmac, http.client, json, math, os, re, secrets
-import signal, socket, subprocess, sys, threading, time, unicodedata, urllib.parse, urllib.request
+import signal, socket, subprocess, sys, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 E = os.environ.get
@@ -63,7 +63,15 @@ def pw_ok(pw):
     return hmac.compare_digest(stored, pw_hash(pw, bytes.fromhex(stored.split(":")[0])))
 
 
+def screen_token():
+    """Сеанс самого экрана: зависит только от ключа, поэтому переживает перезапуск службы при обновлении."""
+    key = first(os.path.join(RUN, "kiosk.key"))
+    return hmac.new(key.encode(), b"screen", "sha256").hexdigest() if key else ""
+
+
 def new_session(local=False):
+    if local and screen_token():
+        return screen_token()
     tok = secrets.token_urlsafe(32)
     with LOCK:
         now = time.time()
@@ -661,18 +669,122 @@ def web(url, limit=8 << 20):
         return f.read(limit)
 
 
+def dir_tags(d):
+    """Теги первой песни в папке."""
+    f = next((os.path.join(d, x) for x in sorted(os.listdir(d)) if x.lower().endswith(SOUND)), None)
+    if not f:
+        return {}
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json", "file:" + f], capture_output=True, timeout=20)
+    j = json.loads(r.stdout or b"{}")
+    return {k.lower().replace(" ", "_"): v for src in [*j.get("streams", []), j.get("format", {})] for k, v in src.get("tags", {}).items()}
+
+
+DISC = re.compile(r"(?i)(cd|disc|disk|диск)\W*\d+.{0,3}")
+YEAR = re.compile(r"(?<!\d)(19|20)\d\d(?!\d)")
+INFO = {}
+
+
+def dir_info(d):
+    """Исполнитель, альбом и год папки: из тегов, а чего нет в тегах, из имён папок."""
+    key = os.stat(d).st_mtime_ns
+    if INFO.get(d, (0,))[0] == key:
+        return INFO[d][1]
+    try:
+        t = dir_tags(d)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        t = {}
+    root, disc, top = os.path.realpath(MUSIC), "", d
+    if DISC.fullmatch(os.path.basename(d)) and os.path.dirname(d) != root:
+        disc, top = os.path.basename(d), os.path.dirname(d)
+    base = re.sub(r"_", " ", os.path.basename(top))
+    up = os.path.dirname(top)
+    bare = re.sub(r"[\[({][^\])}]*[\])}]", " ", base)
+    parts = [x.strip() for x in re.split(r"\s+[-–—]\s+|^\s*(?=(?:19|20)\d\d\W)|(?<=\d{4})\.?\s+", bare) if x and x.strip() and not YEAR.fullmatch(x.strip())]
+    artist = t.get("album_artist") or t.get("albumartist") or t.get("artist") or (parts[0] if len(parts) > 1 else os.path.basename(up) if up != root else "")
+    album = t.get("album") or (parts[-1] if parts else base.strip())
+    year = YEAR.search(str(t.get("date") or t.get("year") or "")) or YEAR.search(base)
+    INFO[d] = (key, {"artist": artist.strip(), "name": album.strip() + (f" ({disc})" if disc and disc.lower() not in album.lower() else ""),
+                     "album": str(t.get("album") or "").strip(), "year": int(year[0]) if year else None})
+    return INFO[d][1]
+
+
+EXTRA = []      # папки с музыкой, которых нет среди альбомов движка
+LOOK = threading.Event()
+
+
+def pages(c, **a):
+    off = 0
+    while True:
+        got = ma(c, limit=500, offset=off, **a)
+        yield from got
+        off += len(got)
+        if len(got) < 500:
+            return
+
+
+def find_extra():
+    """Каждая папка с музыкой должна быть видна в медиатеке, даже если движок её ещё не прочитал или в файлах нет названия альбома."""
+    ids = [p["instance_id"] for p in ma("config/providers") if p.get("domain") == "filesystem_local"]
+    if not ids:
+        return
+    albums = {str(a["item_id"]): str(a["name"]).casefold() for a in pages("music/albums/library_items", provider=ids)}
+    known, shared = set(), set()
+    for t in pages("music/tracks/library_items", provider=ids):
+        if str((t.get("album") or {}).get("item_id")) not in albums:
+            continue
+        dirs = {os.path.dirname(m["item_id"].split("::track")[0]) for m in t["provider_mappings"] if m["provider_domain"] == "filesystem_local"}
+        (known if len(dirs) == 1 else shared).update(dirs)
+    root, out, names_ = os.path.realpath(MUSIC), [], set(albums.values())
+    for d in sound_dirs(root):
+        rel = os.path.relpath(d, root)
+        if d == root or rel in known:
+            continue
+        try:
+            i = dir_info(d)
+        except OSError:
+            continue
+        # одна и та же песня из двух папок хранится в движке один раз: проверяем, есть ли альбом с таким названием
+        if rel in shared and i["album"].casefold() in names_:
+            continue
+        out.append({"path": rel, "artist": i["artist"], "name": i["name"], "year": i["year"]})
+    EXTRA[:] = out
+
+
+def extra_watch():
+    while True:
+        LOOK.clear()
+        try:
+            find_extra()
+        except (MAError, OSError, KeyError, TypeError):
+            pass
+        LOOK.wait(45)
+
+
+SCAN = {"at": 0, "now": None}
+
+
+def scanning():
+    """Читает ли движок сейчас папку с музыкой: доля готового в процентах или None."""
+    if time.time() - SCAN["at"] > 6:
+        SCAN["at"] = time.time()
+        try:
+            run = [t for t in ma("tasks/list") if (t.get("metadata") or {}).get("task_domain") == "music_sync" and t.get("status") in ("pending", "running")
+                   and "filesystem_local" in json.dumps([t.get("id"), t.get("metadata")])]
+            SCAN["now"] = max((int(t.get("progress") or 0) for t in run), default=None)
+        except (MAError, OSError, ValueError, TypeError):
+            SCAN["now"] = None
+    return SCAN["now"]
+
+
 def names(d):
     """Исполнитель и альбом: из тегов, иначе из имени папки «Исполнитель - Альбом»."""
     out = []
-    f = next((os.path.join(d, x) for x in sorted(os.listdir(d)) if x.lower().endswith(SOUND)), None)
-    if f:
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json", "file:" + f], capture_output=True, timeout=20)
-        j = json.loads(r.stdout or b"{}")
-        t = {k.lower().replace(" ", "_"): v for src in [*j.get("streams", []), j.get("format", {})] for k, v in src.get("tags", {}).items()}
+    t = dir_tags(d)
+    if t:
         for a in dict.fromkeys(x for x in (t.get("album_artist") or t.get("albumartist"), t.get("artist")) if x):
             if t.get("album"):
                 out.append((a, t["album"]))
-    if re.fullmatch(r"(?i)(cd|disc|disk|диск)\W*\d+.{0,3}", os.path.basename(d)):
+    if DISC.fullmatch(os.path.basename(d)):
         d = os.path.dirname(d)
     base, up = os.path.basename(d), os.path.basename(os.path.dirname(d))
     parts = [x for x in re.split(r"\s+[-–—]\s+", re.sub(r"[_]", " ", base)) if plain(x)]
@@ -694,6 +806,17 @@ def search_cover(artist, album):
     for x in json.loads(web(f"https://api.deezer.com/search/album?limit=15&q={q}")).get("data", []):
         if alike(x.get("artist", {}).get("name"), artist) and alike(x.get("title"), album) and x.get("cover_xl"):
             return x["cover_xl"]
+    clean = lambda t: re.sub(r'["\\\\]', " ", re.sub(r"[\[({][^\])}]*[\])}]", " ", t)).strip()
+    mb = urllib.parse.quote_plus(f'releasegroup:"{clean(album)}" AND artist:"{clean(artist)}"')
+    for x in json.loads(web(f"https://musicbrainz.org/ws/2/release-group?fmt=json&limit=5&query={mb}")).get("release-groups", []):
+        if alike(x.get("title"), album) and any(alike(c.get("name"), artist) for c in x.get("artist-credit", []) if isinstance(c, dict)):
+            url = f"https://coverartarchive.org/release-group/{x['id']}/front-500"
+            time.sleep(1)      # MusicBrainz просит не чаще раза в секунду
+            try:
+                web(url)
+                return url
+            except urllib.error.HTTPError:
+                continue
     return None
 
 
@@ -706,7 +829,7 @@ def want_cover(rel):
     if path:
         path = path if os.path.isdir(path) else os.path.dirname(path)
         for d in sound_dirs(path, 1):
-            if d != os.path.realpath(MUSIC) and not os.path.exists(found_name(d) + ".no"):
+            if d != os.path.realpath(MUSIC) and not os.path.exists(found_name(d) + ".no2"):
                 WANT[d] = True
                 WAKE.set()
 
@@ -718,21 +841,21 @@ def found_name(d):
 def find_cover(d, root):
     """Ищет обложку одной папке. True, если пришлось обращаться в интернет. Неудачу повторяем через неделю."""
     base = found_name(d)
-    if os.path.exists(base + ".jpg") or os.path.exists(base + ".no") and time.time() - os.path.getmtime(base + ".no") < 7 * 86400:
+    if os.path.exists(base + ".jpg") or os.path.exists(base + ".no2") and time.time() - os.path.getmtime(base + ".no2") < 7 * 86400:
         return False
     try:
         if cover(os.path.relpath(d, root), 512):
             return False
         url = next((u for a, b in names(d)[:4] if (u := search_cover(a, b))), None)
         host = urllib.parse.urlsplit(url or "").hostname or ""
-        if url and url.startswith("https://") and host.endswith((".mzstatic.com", ".dzcdn.net")):
+        if url and url.startswith("https://") and (host.endswith((".mzstatic.com", ".dzcdn.net")) or host == "coverartarchive.org"):
             data = web(url)
             if data.startswith((b"\xff\xd8", b"\x89PNG")):
                 with open(base + ".tmp", "wb") as f:
                     f.write(data)
                 os.replace(base + ".tmp", base + ".jpg")
                 return True
-        open(base + ".no", "w").close()
+        open(base + ".no2", "w").close()
     except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as e:
         print("Обложка:", type(e).__name__, file=sys.stderr)      # нет сети или сервис занят: повторим в следующий круг
         time.sleep(5)
@@ -835,7 +958,56 @@ def cover_watch():
         WAKE.wait(180)
 
 
+# Гости слушают на своём устройстве только музыку с дисков владельца. Сервисы, колонки, настройки и пароль им недоступны.
+GUEST_PORT = int(E("AUDIOHUB_GUEST_PORT", "8092"))
+GUEST_LISTS = {f"music/{k}/library_items" for k in ("albums", "artists", "tracks", "playlists")}
+GUEST_ITEMS = {"music/albums/album_tracks", "music/playlists/playlist_tracks", "music/artists/artist_albums", "music/artists/artist_tracks",
+               "music/artists/top_tracks", "music/albums/get", "music/artists/get", "music/tracks/get"}
+
+
+def guest_by(token):
+    return next((g for g in CONF.get("guests") or [] if token and hmac.compare_digest(g["token"].encode(), token.encode())), None)
+
+
+def on_disk(x):
+    return str(x.get("provider", "")).startswith("filesystem_local") or any(
+        m.get("provider_domain") == "filesystem_local" for m in x.get("provider_mappings") or [])
+
+
+def guest_ma(c, a):
+    """Что гость может спросить у движка: только чтение и только то, что лежит на дисках."""
+    if c == "music/recommendations":      # подборки приходят от сервисов
+        return []
+    disks = [{k: p.get(k) for k in ("type", "domain", "instance_id", "enabled", "name", "default_name")}
+             for p in ma("config/providers") if p.get("domain") == "filesystem_local"]
+    ids = [p["instance_id"] for p in disks]
+    if c == "config/providers":
+        return disks
+    if not ids:
+        raise MAError("Медиатека ещё настраивается")
+    if c in GUEST_LISTS:
+        a = {k: a[k] for k in ("limit", "offset", "order_by", "search") if k in a}
+        return [x for x in ma(c, provider=ids, **a) if on_disk(x)]
+    if c in GUEST_ITEMS and (a.get("provider_instance_id_or_domain") == "library" or a.get("provider_instance_id_or_domain") in ids):
+        got = ma(c, item_id=str(a["item_id"]), provider_instance_id_or_domain=a["provider_instance_id_or_domain"])
+        if isinstance(got, list):
+            return [x for x in got if on_disk(x)]
+        if on_disk(got):
+            return got
+    if c == "music/search":
+        got = ma(c, search_query=str(a["search_query"])[:200], limit=25, providers=["library"])
+        return {k: [x for x in got.get(k) or [] if on_disk(x)] for k in ("artists", "albums", "tracks", "playlists")}
+    if c == "music/browse" and str(a.get("path", "")).split("://")[0] in ids:
+        return [x for x in ma(c, path=a["path"], limit=0) if on_disk(x) or x.get("name") == ".."]
+    if c == "music/item_by_uri" and str(a.get("uri", "")).split("://")[0] in ["library", *ids]:
+        got = ma(c, uri=a["uri"])
+        if on_disk(got):
+            return got
+    raise PermissionError(c)
+
+
 class H(BaseHTTPRequestHandler):
+    guests_only = False
     protocol_version = "HTTP/1.1"
     server_version = "AudioHub"
     sys_version = ""
@@ -845,9 +1017,13 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def session(self):
-        for part in self.headers.get("Cookie", "").split(";"):
+        for part in sorted(self.headers.get("Cookie", "").split(";"), key=lambda x: "audiohub_guest" in x):
             k, _, v = part.strip().partition("=")
-            if k == "audiohub":
+            if k == "audiohub_guest" and (g := guest_by(v)):
+                return {"exp": float("inf"), "local": False, "guest": g["name"], "id": g["id"]}
+            if k == "audiohub" and not self.guests_only:
+                if (real := screen_token()) and hmac.compare_digest(v.encode(), real.encode()):
+                    return {"exp": float("inf"), "local": True}
                 s = SESSIONS.get(hashlib.sha256(v.encode()).hexdigest())
                 if s and s["exp"] > time.time():
                     return s
@@ -874,22 +1050,29 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
-        if u.path == "/kiosk":
+        if u.path == "/kiosk" and not self.guests_only:
             k = urllib.parse.parse_qs(u.query).get("k", [""])[0]
             real = first(os.path.join(RUN, "kiosk.key"))
             if real and hmac.compare_digest(k, real):
                 return self.out(302, b"", Location="/", Set_Cookie=self.cookie(new_session(True)))
             return self.out(403, {"error": "Нет доступа"})
+        m = re.fullmatch(r"/g/([\w-]{20,64})", u.path)
+        if m:
+            if not guest_by(m[1]):
+                return self.out(404, "Эта ссылка больше не действует".encode(), "text/plain; charset=utf-8")
+            return self.out(302, b"", Location="/", Set_Cookie=f"audiohub_guest={m[1]}; Path=/; HttpOnly; SameSite=Lax; Max-Age={400 * 86400}")
         if u.path in ("/", "/index.html"):
             csp = ("default-src 'self'; media-src 'self' data:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
                    "script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             return self.file("index.html", "text/html; charset=utf-8", Content_Security_Policy=csp)
-        if u.path in ("/app.js", "/app.css", "/icon.svg", "/manifest.json"):
+        if u.path in ("/app.js", "/live.js", "/app.css", "/icon.svg", "/manifest.json"):
             t = {"js": "text/javascript", "css": "text/css", "svg": "image/svg+xml", "json": "application/manifest+json"}
             return self.file(u.path[1:], t[u.path.rsplit(".", 1)[1]] + "; charset=utf-8")
         s = self.session()
         if u.path == "/api/hello":
             first_run = not CONF.get("password")
+            if self.guests_only or s and s.get("guest"):
+                return self.out(200, {"first_run": False, "auth": bool(s), "guest": True, "local": False, "name": CONF.get("name", "AudioHub")})
             return self.out(200, {"first_run": first_run, "auth": bool(s), "local": bool(s and s["local"]),
                                   "code": setup_code() if first_run and s and s["local"] else None,
                                   "live": is_live(), "name": CONF.get("name", "AudioHub")})
@@ -900,6 +1083,11 @@ class H(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(u.query).get("s", ["512"])[0]
             size = q if q in ("160", "512", "1024") else "512"
             return self.engine_img(m[1], size)
+        if u.path == "/live" and not s.get("guest"):
+            return self.live()
+        if u.path == "/api/extra":
+            LOOK.set()
+            return self.out(200, EXTRA)
         if u.path in ("/stream", "/api/files"):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
             path = in_music(q.get("p", ""))
@@ -939,6 +1127,15 @@ class H(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             return self.engine_img(q["f"], size) if re.fullmatch(r"[0-9a-f]{16,128}", q.get("f", "")) else self.out(404, {"error": "Нет обложки"})
+        if u.path == "/api/state" and s.get("guest"):
+            try:
+                up = bool(own_player()) or True
+            except (MAError, OSError):
+                up = False
+            return self.out(200, {"guest": True, "scan": scanning(), "engine": up, "live": False, "local": False, "player": None, "volume_mode": "player",
+                                  "name": CONF.get("name", "AudioHub")})
+        if s.get("guest") and not u.path.startswith(("/img/", "/cover", "/stream", "/api/files", "/api/extra")):
+            return self.out(404, {"error": "Не найдено"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
         if u.path == "/api/job":
@@ -947,6 +1144,60 @@ class H(BaseHTTPRequestHandler):
         self.out(404, {"error": "Не найдено"})
 
     do_HEAD = do_GET
+
+    def live(self):
+        """Звук любого сервиса в браузер: соединяет страницу с движком. Вход в движок делаем сами, пароль наружу не уходит."""
+        self.close_connection = True
+        org = self.headers.get("Origin")
+        if self.headers.get("Upgrade", "").lower() != "websocket" or org and urllib.parse.urlsplit(org).netloc != self.headers.get("Host"):
+            return self.out(403, {"error": "Чужой источник"})
+        try:
+            up = socket.create_connection(MA, timeout=10)
+        except OSError:
+            return self.out(502, {"error": "Движок ещё запускается"})
+        with up:
+            try:
+                up.sendall((f"GET /sendspin HTTP/1.1\r\nHost: localhost:{MA[1]}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                            f"Sec-WebSocket-Key: {re.sub(r'[^A-Za-z0-9+/=]', '', self.headers.get('Sec-WebSocket-Key', ''))}\r\n\r\n").encode())
+                f = up.makefile("rb")
+                head = b""
+                while not head.endswith(b"\r\n\r\n") and len(head) < 16384 and (line := f.readline(4096)):
+                    head += line
+                msg = json.dumps({"type": "auth", "token": CONF.get("ma_token")}).encode()
+                mask = secrets.token_bytes(4)
+                up.sendall(b"\x81" + (bytes([128 | len(msg)]) if len(msg) < 126 else b"\xfe" + len(msg).to_bytes(2, "big")) + mask
+                           + bytes(c ^ mask[i % 4] for i, c in enumerate(msg)))
+                op, n = f.read(2)
+                n = int.from_bytes(f.read(2), "big") if n == 126 else n
+                if not head.startswith(b"HTTP/1.1 101") or op != 0x81 or b"auth_ok" not in f.read(n):
+                    raise OSError("движок не принял")
+            except (OSError, ValueError):
+                return self.out(502, {"error": "Движок не ответил"})
+            up.settimeout(None)
+            self.connection.settimeout(None)
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.wfile.write(head)
+
+            def pump():
+                try:
+                    while d := self.rfile.read1(65536):
+                        up.sendall(d)
+                except (OSError, ValueError):
+                    pass
+                try:
+                    up.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            threading.Thread(target=pump, daemon=True).start()
+            try:
+                while d := f.read1(65536):
+                    self.wfile.write(d)
+            except (OSError, ValueError):
+                pass
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def stream(self, path, ctype):
         """Отдаёт файл целиком или частями, как просит браузер при перемотке."""
@@ -998,7 +1249,7 @@ class H(BaseHTTPRequestHandler):
             p, up = None, False
         sys_ = ctl("status")
         bt = bt_outputs(sys_)
-        return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(),
+        return {"player": p and p["player_id"], "engine": up, "hw": hw_params(), "live": is_live(), "scan": scanning(),
                 "local": s["local"], "volume_mode": CONF.get("volume_mode", "player"),
                 "outputs": [{**c, "caps": dac_caps(c["card"])} for c in cards() if not c["input"]] + bt, "new_dac": new_dac(bt), "output": first(ETC + "/output"),
                 "ma_password": CONF.get("ma_password"), "ma_port": MA[1], "vf_port": VF_PORT, "screen_port": SCREEN_PORT, "name": CONF.get("name", "AudioHub"),
@@ -1033,6 +1284,15 @@ class H(BaseHTTPRequestHandler):
 
     def route(self, b):
         p, s = self.path, self.session()
+        if self.guests_only or s and s.get("guest"):
+            if not s:
+                return self.out(401, {"error": "Откройте ссылку, которую вам прислали"})
+            if p == "/api/ma":
+                try:
+                    return self.out(200, {"result": guest_ma(str(b["command"]), dict(b.get("args") or {}))})
+                except PermissionError:
+                    pass
+            return self.out(403, {"error": "Недоступно в гостевом режиме"})
         if p == "/api/setup":
             if CONF.get("password"):
                 return self.out(409, {"error": "Уже настроено"})
@@ -1086,6 +1346,18 @@ class H(BaseHTTPRequestHandler):
                 return self.out(400, {"error": "Установка запускается на экране самого устройства"})
             r = ctl(str(b["action"]), **{k: v for k, v in b.items() if k in ("service", "on", "ssid", "password", "share", "user", "kind", "mac")})
             return self.out(200 if r.get("ok") else 502, r)
+        if p == "/api/guests":
+            gs = list(CONF.get("guests") or [])
+            if b.get("do") == "add":
+                name = re.sub(r"[^\w .-]", "", str(b.get("name", "")), flags=re.U).strip()[:30]
+                if not name or len(gs) >= 20:
+                    return self.out(400, {"error": "Напишите имя гостя" if not name else "Слишком много гостей"})
+                gs.append({"id": secrets.token_hex(6), "name": name, "token": secrets.token_urlsafe(32), "at": int(time.time())})
+                save(guests=gs)
+            elif b.get("do") == "del":
+                gs = [g for g in gs if g["id"] != b.get("id")]
+                save(guests=gs)
+            return self.out(200, {"guests": gs})
         if p == "/api/usb/copy":
             usb_copy(str(b["name"]))
             return self.out(200, {"ok": True})
@@ -1147,7 +1419,7 @@ class VFProxy(H):
     upstream, title = VF, "VinylFlow"
 
     def relay(self):
-        if not self.session() or not CONF.get("password"):
+        if not (s := self.session()) or s.get("guest") or not CONF.get("password"):
             self.close_connection = True
             return self.out(401, "Сначала войдите в AudioHub".encode(), "text/plain; charset=utf-8")
         org = self.headers.get("Origin")
@@ -1205,6 +1477,11 @@ class ScreenProxy(VFProxy):
     upstream, title = SCREEN, "Экран"
 
 
+class GuestH(H):
+    """Вход из интернета (Tailscale Funnel) ведёт только сюда: пароль и настройки здесь не принимаются вообще."""
+    guests_only = True
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
@@ -1223,8 +1500,9 @@ def main():
     os.umask(0o027)
     os.makedirs(STATE, exist_ok=True)
     if not E("AUDIOHUB_FAKE_LIVE"):
-        with open(os.path.join(RUN, "kiosk.key"), "w") as f:
-            f.write(secrets.token_urlsafe(32))
+        if not first(os.path.join(RUN, "kiosk.key")):      # ключ живёт до перезагрузки, иначе экран после обновления просит пароль
+            with open(os.path.join(RUN, "kiosk.key"), "w") as f:
+                f.write(secrets.token_urlsafe(32))
     code = setup_code()
     if code:
         try:
@@ -1236,9 +1514,11 @@ def main():
     threading.Thread(target=usb_watch, daemon=True).start()
     threading.Thread(target=music_watch, daemon=True).start()
     threading.Thread(target=cover_watch, daemon=True).start()
+    threading.Thread(target=extra_watch, daemon=True).start()
     threading.Thread(target=dac_watch, daemon=True).start()
     threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
     threading.Thread(target=Server(("", SCREEN_PORT), ScreenProxy).serve_forever, daemon=True).start()
+    threading.Thread(target=Server(("::ffff:127.0.0.1" if Server.address_family == socket.AF_INET6 else "127.0.0.1", GUEST_PORT), GuestH).serve_forever, daemon=True).start()
     Server(("", PORT), H).serve_forever()
 
 

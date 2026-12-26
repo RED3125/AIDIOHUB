@@ -4,7 +4,7 @@
 Принимает одну строку JSON и выполняет только действия из таблицы ACTIONS.
 Все значения проверяются здесь, оболочка не используется нигде.
 """
-import json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, time
+import json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
 
 ETC = "/etc/audiohub"
 UNITS = {"spotify": ["raspotify"], "airplay": ["shairport-sync"], "samba": ["smbd"],
@@ -75,7 +75,7 @@ def status(_):
             bt = [d for d in json.loads(sh(BT, "list", timeout=5)) if d["audio"]]
         except (Fail, OSError, ValueError, subprocess.TimeoutExpired):
             pass
-    return {"bt_audio": bt, "local_disks": local_disks(), "arch": platform.machine(), "ips": ips, "tailscale": tailscale_state(), "nas": nas,
+    return {"bt_audio": bt, "local_disks": local_disks(), "arch": platform.machine(), "ips": ips, "tailscale": {**tailscale_state(), "funnel": funnel_state()}, "nas": nas,
             "roon": {"bridge": os.path.isdir("/opt/RoonBridge"), "server": os.path.isdir("/opt/RoonServer"),
                      "app": os.path.exists("/usr/bin/wine"), "installing": active_or_starting("audiohub-roon-setup")},
             "services": {k: active(v[0]) for k, v in UNITS.items()}}
@@ -195,6 +195,41 @@ def tailscale(a):
                 return {"url": t["url"]}
         raise Fail("Tailscale не ответил, проверьте интернет")
     return {}
+
+
+def funnel_state():
+    try:
+        return "8092" in sh("tailscale", "serve", "status", "--json", check=False, timeout=5) and '"AllowFunnel"' in sh(
+            "tailscale", "serve", "status", "--json", check=False, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def guest_net(a):
+    """Гостевые ссылки через интернет. Наружу смотрит только гостевой порт, основной вход остаётся закрытым."""
+    if a.get("on") is not True:
+        sh("tailscale", "funnel", "--https=443", "off", check=False)
+        return {}
+    if not tailscale_state()["running"]:
+        raise Fail("Сначала включите удалённый доступ")
+    p = subprocess.Popen(["tailscale", "funnel", "--bg", "--https=443", "http://127.0.0.1:8092"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    out = []
+    t = threading.Thread(target=lambda: [out.append(x) for x in p.stdout], daemon=True)
+    t.start()
+    for _ in range(50):
+        time.sleep(0.5)
+        m = re.search(r"https://login\.tailscale\.com/f/\S+", "".join(out))
+        if m:
+            p.terminate()
+            return {"url": m[0]}
+        if p.poll() is not None:
+            break
+    else:
+        p.terminate()
+    if p.poll() == 0 and funnel_state():
+        return {}
+    raise Fail("Tailscale не открыл доступ: " + " ".join("".join(out).split())[-200:])
 
 
 def nas(a):
@@ -396,7 +431,7 @@ def install_state(_):
 
 
 ACTIONS = {"install_list": install_list, "install_start": install_start, "install_state": install_state, "status": status, "output": output, "setup": setup, "service": service, "wifi_list": wifi_list, "wifi": wifi,
-           "tailscale": tailscale, "nas": nas, "roon": roon, "roon_app": roon_app, "usb_eject": usb_eject, "disk_on": disk_on, "bt_scan": bt_scan, "bt_pair": bt_pair, "bt_state": bt_state,
+           "tailscale": tailscale, "guest_net": guest_net, "nas": nas, "roon": roon, "roon_app": roon_app, "usb_eject": usb_eject, "disk_on": disk_on, "bt_scan": bt_scan, "bt_pair": bt_pair, "bt_state": bt_state,
            "bt_remove": bt_remove, "update": update,
            "reboot": lambda _: sh("systemctl", "reboot", "--no-block") and {} or {},
            "poweroff": lambda _: sh("systemctl", "poweroff", "--no-block") and {} or {}}
