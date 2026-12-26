@@ -728,7 +728,7 @@ def dir_info(d):
     return INFO[d][1]
 
 
-EXTRA = {"list": [], "split": [], "fix": {}, "kin": {}}      # альбомы-папки и номера альбомов движка, вместо которых их показываем
+EXTRA = {"list": [], "split": [], "fix": {}, "kin": {}, "gone": []}      # альбомы-папки и номера альбомов движка, вместо которых их показываем
 TRACKS = {}                             # файл -> что о нём знает движок
 LOOK = threading.Event()
 
@@ -816,7 +816,141 @@ def edition(rel, info):
 ASK = {}      # альбомы, чей год надо узнать
 
 
+# Одинаковые копии альбома. Названия не сравниваем вовсе: одна и та же песня с двух концертов так же зовётся, но звучит иначе.
+SAME = {}      # «папка|папка|приметы файлов» -> совпал ли звук всех песен
+SAME_FILE = os.path.join(STATE, "same.json")
+PAIRS, PAIRS_WAKE = collections.OrderedDict(), threading.Event()
+
+
+def raw_sound(item, start, length):
+    """Кусок песни отсчётами, два канала по 32 бита: так запись не зависит от формата файла."""
+    f, at = item, 0
+    if "::track" in item:
+        f, at, _ = cue_part(item)
+    return subprocess.run(["nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error", "-ss", f"{max(0, at + start):.4f}", "-t", f"{length:.4f}", "-i", "file:" + f,
+                           "-map", "0:a:0", "-f", "s32le", "-c:a", "pcm_s32le", "-"], capture_output=True, timeout=120).stdout
+
+
+def sound_form(item):
+    f = cue_part(item)[0] if "::track" in item else item
+    got = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels", "-of", "json", "file:" + f], capture_output=True, timeout=30)
+    x = json.loads(got.stdout)["streams"][0]
+    return int(x["sample_rate"]), int(x["channels"])
+
+
+def same_song(a, b, seconds):
+    """Тот же звук отсчёт в отсчёт, пусть и сдвинутый: у разных копий одного диска начало отличается на доли секунды."""
+    form = sound_form(a)
+    if form != sound_form(b):
+        return False
+    frame, heard = form[1] * 4, 0
+    piece = min(5.0, seconds / 6)
+    for part in (0.15, 0.45, 0.72):      # до самого конца не доходим: у сдвинутой копии хвост обрезан
+        at = seconds * part
+        x, y = raw_sound(a, at, piece), raw_sound(b, at - 1.6, piece + 3.2)
+        if len(x) < frame * 1000:
+            return False
+        if len(set(x[k:k + frame] for k in range(0, len(x), frame * 97))) < 20:
+            continue      # тишина ничего не доказывает
+        i = y.find(x)
+        while i > 0 and i % frame:
+            i = y.find(x, i + 1)
+        if i < 0:
+            return False
+        heard += 1
+    return heard > 0
+
+
+def same_album(a, b):
+    """Каждой песне одной папки нашлась такая же в другой."""
+    left = list(b)
+    for item, sec in a:
+        near = sorted((x for x in left if abs(x[1] - sec) < 1.6), key=lambda x: abs(x[1] - sec))
+        hit = next((x for x in near if same_song(item, x[0], min(sec, x[1]))), None)
+        if not hit:
+            return False
+        left.remove(hit)
+    return not left
+
+
+def same_watch():
+    try:
+        with open(SAME_FILE) as f:
+            SAME.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    while True:
+        PAIRS_WAKE.wait(60)
+        PAIRS_WAKE.clear()
+        news = False
+        while PAIRS:
+            key, (a, b) = PAIRS.popitem(last=False)
+            if key in SAME:
+                continue
+            try:
+                SAME[key] = same_album(a, b)
+            except (OSError, ValueError, KeyError, IndexError, StopIteration, subprocess.SubprocessError):
+                SAME[key] = False      # файл не читается: считаем альбомы разными
+            news = news or SAME[key]
+            try:
+                with open(SAME_FILE + ".tmp", "w") as f:
+                    json.dump(SAME, f)
+                os.replace(SAME_FILE + ".tmp", SAME_FILE)
+            except OSError:
+                pass
+        if news:
+            LOOK.set()
+
+
+def find_copies(albums, seen):
+    """Лишние копии: папка -> папка, которую оставляем. Сравниваем только альбомы с тем же числом песен той же длины."""
+    root, songs = os.path.realpath(MUSIC), collections.defaultdict(list)
+    for item, t in seen.items():
+        songs[top_dir(os.path.dirname(item.split("::track")[0]))].append((os.path.join(root, item), float(t["duration"] or 0)))
+    sizes = collections.defaultdict(list)
+    for x in albums:
+        got = songs.get(x["path"])
+        if got and all(d > 5 for _, d in got):
+            sizes[len(got)].append((x["path"], sorted(got, key=lambda y: y[1])))
+    boss = {}
+
+    def head(p):
+        while boss.get(p, p) != p:
+            p = boss[p]
+        return p
+    for group in sizes.values():
+        group.sort(key=lambda g: g[0])
+        for i, (pa, a) in enumerate(group):
+            for pb, b in group[i + 1:]:
+                if any(abs(x[1] - y[1]) > 1.5 for x, y in zip(a, b)):
+                    continue
+                try:
+                    sign = hashlib.sha256("|".join(f"{f}{st.st_size}{st.st_mtime_ns}" for l in (a, b) for f in sorted({y[0].split("::track")[0] for y in l}) for st in [os.stat(f)])
+                                          .encode(errors="surrogateescape")).hexdigest()
+                except OSError:
+                    continue
+                if sign not in SAME:
+                    PAIRS[sign] = (a, b)
+                    PAIRS_WAKE.set()
+                elif SAME[sign]:
+                    x, y = sorted((head(pa), head(pb)), key=lambda p: (not own_cover(p), bool(re.search(r"(?i)copy|копия|\(\d\)$", p)), len(p), p))
+                    boss[y] = x
+    return {p: head(p) for p in boss if head(p) != p}
+
+
+def own_cover(top):
+    return (cover_in(os.path.join(os.path.realpath(MUSIC), top), 0) or "").lower().endswith(PICS)
+
+
+EXTRA_LOCK = threading.Lock()
+
+
 def find_extra():
+    with EXTRA_LOCK:      # обход по расписанию и кнопка «Скрыть» не мешают друг другу
+        look_extra()
+
+
+def look_extra():
     """Одна папка, один альбом. Находит папки, которых нет среди альбомов движка, и издания, которые движок склеил по одинаковым тегам."""
     ids = [p["instance_id"] for p in ma("config/providers") if p.get("domain") == "filesystem_local"]
     if not ids:
@@ -910,9 +1044,20 @@ def find_extra():
             order_[x.get("id") or x["path"]] = [first, title]
     for x in out:
         x.pop("title")
+    # Лишние копии и то, что спрятал хозяин, в медиатеке не показываем. Файлы остаются на месте.
+    show, hide = set(CONF.get("apart", [])), set(CONF.get("hide", []))
+    copies, gone = find_copies([x for x in out + solo if x["path"]], seen), []
+    for x in out + solo:
+        why = "hide" if x["path"] in hide else "copy" if x["path"] in copies and x["path"] not in show else ""
+        if x["path"] and why:
+            gone.append({"path": x["path"], "name": x["name"], "artist": x["artist"], "why": why, "of": copies.get(x["path"], "") if why == "copy" else ""})
+            if "id" in x:
+                split.append(x["id"])
+    lost = {g["path"] for g in gone}
+    out = [x for x in out if x["path"] not in lost]
     TRACKS.clear()
     TRACKS.update(seen)
-    EXTRA.update(list=out, split=split, fix=fixes, kin=order_)
+    EXTRA.update(list=out, split=split, fix=fixes, kin=order_, gone=gone)
     ASK.clear()
     ASK.update(ask)
 
@@ -1407,14 +1552,24 @@ def find_cover(d, root):
     try:
         if cover(os.path.relpath(d, root), 512):
             return False
-        url = search_cover(names(d)[:4], release_info(d))
+        try:
+            url, sure = search_cover(names(d)[:4], release_info(d)), True
+        except OSError:      # MusicBrainz занят: пока берём обложку из магазина, а точную поищем в следующий круг
+            if os.path.exists(base + ".jpg"):
+                raise
+            i, sure = release_info(d), False
+            url = next((u for a, b in names(d)[:4] for t in titles(a, b) for who, name, _, u in shop_covers(f"{a} {t}")
+                        if alike(who, a) and alike(name, t) and not kinds(name) - i["kinds"]), None)
+            if not url:
+                raise
         if url and from_shops(url):
             data = web(url)
             if data.startswith((b"\xff\xd8", b"\x89PNG")):
                 with open(base + ".tmp", "wb") as f:
                     f.write(data)
                 os.replace(base + ".tmp", base + ".jpg")
-                open(base + ".v3", "w").close()
+                if sure:
+                    open(base + ".v3", "w").close()
                 CHANGED.add(d)
                 return True
         if not fresh and os.path.exists(base + ".jpg"):
@@ -1959,6 +2114,21 @@ class H(BaseHTTPRequestHandler):
                 os.unlink(f)
             save(covers=int(CONF.get("covers", 0)) + 1)
             return self.out(200, {"ok": True})
+        if p in ("/api/hide", "/api/unhide"):
+            path = in_music(album_path(str(b["a"])) if b.get("a") else str(b["p"]))
+            if not path:
+                return self.out(404, {"error": "Папка не найдена"})
+            root = os.path.realpath(MUSIC)
+            top = top_dir(os.path.relpath(path if os.path.isdir(path) else os.path.dirname(path), root))
+            hide, apart = set(CONF.get("hide", [])) - {top}, set(CONF.get("apart", []))
+            if p == "/api/hide":
+                hide.add(top)
+                apart.discard(top)
+            else:
+                apart.add(top)
+            save(hide=sorted(hide), apart=sorted(apart))
+            find_extra()
+            return self.out(200, {"ok": True})
         if p == "/api/rescan":
             INFO.clear()
             for f in glob.glob(os.path.join(FOUND, "*.no2")):
@@ -2139,6 +2309,7 @@ def main():
     threading.Thread(target=extra_watch, daemon=True).start()
     threading.Thread(target=dr_watch, daemon=True).start()
     threading.Thread(target=year_watch, daemon=True).start()
+    threading.Thread(target=same_watch, daemon=True).start()
     threading.Thread(target=dac_watch, daemon=True).start()
     threading.Thread(target=Server(("", VF_PORT), VFProxy).serve_forever, daemon=True).start()
     threading.Thread(target=Server(("", SCREEN_PORT), ScreenProxy).serve_forever, daemon=True).start()
