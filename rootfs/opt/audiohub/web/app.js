@@ -1,6 +1,6 @@
 "use strict";
 const $=(s,e=document)=>e.querySelector(s),esc=s=>String(s??"").replace(/[&<>"']/g,c=>"&#"+c.charCodeAt()+";");
-const P={files:"M3 6a1 1 0 011-1h5l2 2h9a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1z",roon:"M12 21a9 9 0 100-18 9 9 0 000 18zM9.5 8.5v7l6-3.5z",home:"M3 11l9-8 9 8v9a1 1 0 01-1 1h-5v-6H9v6H4a1 1 0 01-1-1z",lib:"M4 4v16M9 4v16M14 5l5 15",radio:"M12 12v9M8 16a6 6 0 118 0M5 19a10 10 0 1114 0",search:"M11 18a7 7 0 100-14 7 7 0 000 14zM21 21l-5-5",svc:"M4 7h16M4 12h16M4 17h10",disc:"M12 21a9 9 0 100-18 9 9 0 000 18zM12 14a2 2 0 100-4 2 2 0 000 4z",dev:"M4 6h16v12H4zM8 15v-3M12 15V9M16 15v-2",vol:"M4 10v4h4l5 4V6L8 10zM16 9a4 4 0 010 6M19 6a8 8 0 010 12",down:"M5 9l7 6 7-6",shuf:"M3 7h4l10 10h4M3 17h4l3-3M14 10l3-3h4M18 4l3 3-3 3M18 14l3 3-3 3",rep:"M17 2l4 4-4 4M3 11V9a3 3 0 013-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 01-3 3H3",heart:"M12 20s-8-5-8-11a4.5 4.5 0 018-2.5A4.5 4.5 0 0120 9c0 6-8 11-8 11z"};
+const P={note:"M9 18V5l11-2v13M9 18a3 3 0 11-6 0 3 3 0 016 0zM20 16a3 3 0 11-6 0 3 3 0 016 0z",files:"M3 6a1 1 0 011-1h5l2 2h9a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1z",roon:"M12 21a9 9 0 100-18 9 9 0 000 18zM9.5 8.5v7l6-3.5z",home:"M3 11l9-8 9 8v9a1 1 0 01-1 1h-5v-6H9v6H4a1 1 0 01-1-1z",lib:"M4 4v16M9 4v16M14 5l5 15",radio:"M12 12v9M8 16a6 6 0 118 0M5 19a10 10 0 1114 0",search:"M11 18a7 7 0 100-14 7 7 0 000 14zM21 21l-5-5",svc:"M4 7h16M4 12h16M4 17h10",disc:"M12 21a9 9 0 100-18 9 9 0 000 18zM12 14a2 2 0 100-4 2 2 0 000 4z",dev:"M4 6h16v12H4zM8 15v-3M12 15V9M16 15v-2",vol:"M4 10v4h4l5 4V6L8 10zM16 9a4 4 0 010 6M19 6a8 8 0 010 12",down:"M5 9l7 6 7-6",shuf:"M3 7h4l10 10h4M3 17h4l3-3M14 10l3-3h4M18 4l3 3-3 3M18 14l3 3-3 3",rep:"M17 2l4 4-4 4M3 11V9a3 3 0 013-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 01-3 3H3",heart:"M12 20s-8-5-8-11a4.5 4.5 0 018-2.5A4.5 4.5 0 0120 9c0 6-8 11-8 11z"};
 const F={play:"M7 4.5v15l13-7.5z",pause:"M6 4h4.5v16H6zM13.5 4H18v16h-4.5z",next:"M3 5v14l9-7zM12 5v14l9-7z",prev:"M21 5v14l-9-7zM12 5v14l-9-7z"};
 const ic=n=>F[n]?`<svg class="i f" viewBox="0 0 24 24" aria-hidden="true"><path d="${F[n]}"/></svg>`:`<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${P[n]}"/></svg>`;
 const fmt=s=>{s=Math.max(0,Math.round(s||0));return Math.floor(s/60)+":"+String(s%60).padStart(2,"0")};
@@ -34,7 +34,18 @@ const play=(m,extra={})=>run(()=>{if(!S.player)throw Error("Аудиовыход
 
 /* ---- навигация ---- */
 const NAV=[["home","Главная","home"],["lib","Медиатека","lib"],["radio","Радио","radio",1],["files","Папки","files",1],["search","Поиск","search"],["services","Сервисы","svc",1],["roon","Roon","roon",1],["rip","Оцифровка","disc"],["device","Устройство","dev"]];
-function nav(){$("#nav").innerHTML=`<div class="brand"><img src="/icon.svg" alt="">${esc(S.name||"AudioHub")}</div>`+NAV.map(([k,t,i,w])=>`<button class="${w?"wide":""}" data-go="${k}" ${route[0]===k?"aria-current=page":""}>${ic(i)}${t}</button>`).join("")+`<div class="sp"></div>`+(S.live?`<div class="live">Работает с флешки. После перезагрузки настройки сбросятся.<button data-act="install">Установить на диск</button></div>`:"")}
+/* подключённые сервисы: у каждого свой раздел со своей медиатекой */
+const NOLIB=["builtin","test","filesystem_local","radiobrowser","tunein"],SNAME={qobuz:"Qobuz",tidal:"Tidal",apple_music:"Apple Music",ytmusic:"YouTube Music",spotify:"Spotify",deezer:"Deezer",yandex_music:"Яндекс Музыка"};
+let SV=[],SRC=null;
+async function services(){const cf=await ma("config/providers").catch(()=>null);if(!cf)return;const l=cf.filter(c=>c.type==="music"&&c.enabled!==false&&!NOLIB.includes(c.domain)),nm=c=>SNAME[c.domain]||c.name||c.default_name||c.domain;
+  FS=cf.find(c=>c.domain==="filesystem_local")?.instance_id||FS;const nx=l.map(c=>({id:c.instance_id,domain:c.domain,name:nm(c)+(l.filter(x=>x.domain===c.domain).length>1&&c.name&&c.name!==nm(c)?` (${c.name})`:"")}));
+  if(JSON.stringify(nx)!==JSON.stringify(SV)){SV=nx;nav();if(route[0]==="lib"||route[0]==="svc")render()}}
+const inSrc=o=>!SRC||!(o.provider_mappings||[]).length||o.provider_mappings.some(m=>m.provider_instance===SRC);
+const shelves=l=>l.filter(([r,i])=>i.length).map(([r,i])=>`<h2>${esc(ROW[r.item_id]||r.name)}</h2><div class="row">${i.slice(0,20).map(tile).join("")}</div>`).join("");
+const shelf=r=>(r.items?.length?Promise.resolve(r.items):ma("music/recommendations/items",{provider:r.provider,item_id:r.item_id}).catch(()=>[])).then(x=>[r,Array.isArray(x)?x:x?.items||[]]);
+const libBody=async(k,p)=>{const d=await ma(`music/${k}/library_items`,{limit:3000,order_by:k==="tracks"?"name":"sort_name",...(p?{provider:p}:{})});return d.length?(k==="tracks"?d.map(t=>track(t)).join(""):`<div class="grid">${d.map(tile).join("")}</div>`):""};
+const srcRow=cur=>SV.length?`<div class="more"><button class="btn ${cur?"":"p"}" data-go="lib">Моя музыка</button>${SV.map(x=>`<button class="btn ${cur===x.id?"p":""}" data-go="svc" data-arg="${esc(x.id)}">${esc(x.name)}</button>`).join("")}</div>`:"";
+function nav(){$("#nav").innerHTML=`<div class="brand"><img src="/icon.svg" alt="">${esc(S.name||"AudioHub")}</div>`+NAV.map(([k,t,i,w])=>`<button class="${w?"wide":""}" data-go="${k}" ${route[0]===k?"aria-current=page":""}>${ic(i)}${t}</button>`+(k==="lib"?SV.map(x=>`<button class="wide" data-go="svc" data-arg="${esc(x.id)}" ${route[0]==="svc"&&route[1]===x.id?"aria-current=page":""}>${ic("note")}<span class="cut">${esc(x.name)}</span></button>`).join(""):"")).join("")+`<div class="sp"></div>`+(S.live?`<div class="live">Работает с флешки. После перезагрузки настройки сбросятся.<button data-act="install">Установить на диск</button></div>`:"")}
 function go(...r){if(r[0]==="back")r=hist.pop()||["home"];else hist.push(route);route=r;nav();render()}
 async function render(){
   clearInterval(timer);const v=$("#view"),my=route;v.scrollTop=0;v.innerHTML=`<h1>${{home:"Главная",lib:"Медиатека",radio:"Радио",files:"Папки",search:"Поиск",services:"Сервисы",roon:"Roon",rip:"Оцифровка",device:"Устройство"}[my[0]]||""}</h1><p class="mut">Загрузка…</p>`;
@@ -50,16 +61,19 @@ async function installing(){show(`<h2>Устанавливаю AudioHub</h2><p i
     if(s?.status==="error"){dlg.oncancel=null;return show(`<h2>Установка не удалась</h2><p>${esc(s.step||"")}</p><p>${esc(s.error||"")}</p><p class="mut">Сфотографируйте это окно.</p><button class="btn" data-x>Закрыть</button>`)}
     await new Promise(r=>setTimeout(r,1500))}}
 let FS="",FILES=[];const VIEWS={
-  async home(){
+  async home(){SRC=null;
     const rows=(await ma("music/recommendations")).filter(r=>r.enabled_by_default!==false).slice(0,10);
     const [alb,...rs]=await Promise.all([ma("music/albums/library_items",{limit:20,order_by:"timestamp_added_desc"}).catch(()=>[]),
       ...rows.map(r=>(r.items?.length?Promise.resolve(r.items):ma("music/recommendations/items",{provider:r.provider,item_id:r.item_id}).catch(()=>[])).then(x=>[r,Array.isArray(x)?x:x?.items||[]]))]);
     const skip=new Set(["recently_added_albums"]);
     const h=(alb.length?`<h2>Недавно добавленные</h2><div class="row">${alb.map(tile).join("")}</div>`:"")+rs.filter(([r,i])=>i.length&&!skip.has(r.item_id)).map(([r,i])=>`<h2>${esc(ROW[r.item_id]||r.name)}</h2><div class="row">${i.slice(0,20).map(tile).join("")}</div>`).join("");
     return h1("Главная")+MORE+(h||empty("Добавьте музыку","Подключите стриминговый сервис, скопируйте файлы по сети или оцифруйте диск.",`<button class="btn p" data-go="services">Подключить сервис</button>`))},
-  async lib(k="albums"){
-    const d=await ma(`music/${k}/library_items`,{limit:300,order_by:k==="tracks"?"name":"sort_name"});
-    return h1("Медиатека")+`<div class="seg">${LIB.map(([i,t])=>`<button data-go="lib" data-arg="${i}" aria-pressed="${i===k}">${t}</button>`).join("")}</div>`+(d.length?(k==="tracks"?d.map(t=>track(t)).join(""):`<div class="grid">${d.map(tile).join("")}</div>`):empty("Здесь пока пусто","Музыка появится после синхронизации сервисов или папки."))},
+  async lib(k="albums"){if(!FS)await services();SRC=FS||null;
+    return h1("Медиатека")+srcRow("")+`<div class="seg">${LIB.map(([i,t])=>`<button data-go="lib" data-arg="${i}" aria-pressed="${i===k}">${t}</button>`).join("")}</div>`+(await libBody(k,k==="playlists"?null:FS)||empty("Здесь пока пусто","Здесь музыка с вашего диска. Скопируйте её по сети, и она появится сама через пару минут."))},
+  async svc(id,k){SRC=id;const x=SV.find(v=>v.id===id);if(!x)throw Error("Сервис отключён");let body="";
+    if(!k||k==="home"){const rs=(await ma("music/recommendations").catch(()=>[])).filter(r=>r.provider===id||r.provider===x.domain).slice(0,14);body=shelves(await Promise.all(rs.map(shelf)));k=body||k?"home":"albums"}
+    if(k!=="home")body=await libBody(k,id);
+    return h1(esc(x.name))+srcRow(id)+`<div class="seg">${[["home","Обзор"],...LIB].map(([i,t])=>`<button data-go="svc" data-arg="${esc(id)}" data-tab="${i}" aria-pressed="${i===k}">${t}</button>`).join("")}</div>`+(body||empty("Здесь пока пусто",k==="home"?`${esc(x.name)} не прислал подборок. Посмотрите свои альбомы и плейлисты.`:`Здесь то, что добавлено в избранное в ${esc(x.name)}. Новое появляется после синхронизации.`))},
   async radio(){const d=await ma("music/radios/library_items",{limit:200});return h1("Радио")+(d.length?`<div class="grid">${d.map(tile).join("")}</div>`:empty("Нет сохранённых станций","Подключите каталог радиостанций в разделе «Сервисы», затем найдите станцию через поиск.",`<button class="btn" data-go="services">Открыть сервисы</button>`))},
   async files(p){
     if(!FS)FS=(await ma("config/providers")).find(c=>c.domain==="filesystem_local")?.instance_id;if(!FS)throw Error("Движок ещё настраивается, попробуйте через минуту");
@@ -71,10 +85,10 @@ let FS="",FILES=[];const VIEWS={
       +dirs.map(d=>`<button class="tr" data-go="files" data-arg="${esc(d.path)}">${pic(cov(d.path.slice(root.length),160),"dir","dir")}<span><b>${esc(!parts.length&&d.name==="USB"?"Диски":d.name)}</b><span class="s">Папка</span></span><time>›</time></button>`).join("")
       +tr.map((x,i)=>`<button class="tr" data-uri="${esc(x.uri)}" data-file="${i}"><span class="n">${i+1}</span><span><b>${esc(/::track/.test(file(x))?x.name:file(x))}</b><span class="s">${esc([by(x),/::track/.test(file(x))?"":x.name].filter(Boolean).join(" · "))}</span></span><time>${x.duration?fmt(x.duration):""}</time></button>`).join("")
       +(l.length?"":empty("Здесь нет музыки","Подключите USB-диск, скопируйте файлы по сети или добавьте диск этого компьютера.",`<button class="btn p" data-go="device">Открыть «Устройство»</button>`))},
-  search(){return h1("Поиск")+`<input id="sq" type="search" placeholder="Песни, альбомы, исполнители, станции" aria-label="Поиск" autocomplete="off"><div id="sr" style="margin-top:24px"></div>`},
+  search(){SRC=null;return h1("Поиск")+`<input id="sq" type="search" placeholder="Песни, альбомы, исполнители, станции" aria-label="Поиск" autocomplete="off"><div id="sr" style="margin-top:24px"></div>`},
   async open(k){
     const o=items[k],t=o.media_type,a={item_id:o.item_id,provider_instance_id_or_domain:o.provider};
-    if(t==="artist"){const [al,tr]=await Promise.all([ma("music/artists/artist_albums",a),ma("music/artists/top_tracks",a).catch(()=>[])]);
+    if(t==="artist"){const [al,tr]=await Promise.all([ma("music/artists/artist_albums",a),ma("music/artists/top_tracks",a).catch(()=>[])]).then(l=>l.map(y=>y.filter(inSrc)));
       return `<div class="hero">${art(o,1024,"round")}<div><h1>${esc(o.name)}</h1><div class="acts"><button class="btn p" data-play="${k}">${ic("play")}Слушать</button></div></div></div>`+(tr.length?`<h2>Популярное</h2>${tr.slice(0,8).map(x=>track(x)).join("")}`:"")+(al.length?`<h2>Альбомы</h2><div class="grid">${al.map(tile).join("")}</div>`:"")}
     const tr=await ma(t==="album"?"music/albums/album_tracks":"music/playlists/playlist_tracks",a),f=tr[0]?.provider_mappings?.[0]?.audio_format;
     return `<div class="hero">${art(o,1024)}<div><h1>${esc(o.name)}</h1><div class="by">${esc(by(o)||"Плейлист")}</div><div class="mut" style="margin-top:6px">${[o.year,`Треков: ${tr.length}`,f&&f.bit_depth>0&&f.content_type!=="?"?`${esc(f.content_type.toUpperCase())} ${f.bit_depth} бит / ${f.sample_rate/1000} кГц`:""].filter(Boolean).join(" · ")}</div><div class="acts"><button class="btn p" data-play="${k}">${ic("play")}Слушать</button><button class="btn" data-play="${k}" data-shuffle="1">${ic("shuf")}Перемешать</button></div></div></div>`+tr.map((x,i)=>track(x,t==="album"?x.track_number||i+1:0,o)).join("")},
@@ -154,7 +168,7 @@ async function queue(){if(!Q||!$("#now.open"))return;const k=[Q.queue_id,Q.items
   const l=await ma("player_queues/items",{queue_id:Q.queue_id,limit:60,offset:(Q.current_index||0)+1}).catch(()=>[]);const b=$("#now .q");if(b)b.innerHTML=`<h2>Далее</h2>`+(l.length?l.map((i,k)=>{const m={...(i.media_item||{}),image:i.image,name:i.media_item?.name||i.name,duration:i.duration};return `<button class="tr" data-idx="${esc(i.queue_item_id)}"><span class="n">${k+1}</span><span><b>${esc(m.name)}</b><span class="s">${esc(by(m))}</span></span><time>${fmt(m.duration)}</time></button>`}).join(""):`<p class="mut">Очередь закончилась</p>`)}
 let ticking=false,n=0;
 async function tick(){if(ticking||document.hidden||$("#app").hidden)return;ticking=true;
-  try{if(n++%4===0||!S.player){const was=S.live+S.name;S=await get("/api/state");if(was!==S.live+S.name)nav();const nd=S.new_dac?.id||"";if(nd&&nd!==dacSeen)toast(`Найден ЦАП ${S.new_dac.name}. Выберите его в разделе «Устройство»`);dacSeen=nd}
+  try{if(n++%4===0||!S.player){const was=S.live+S.name;S=await get("/api/state");if(was!==S.live+S.name)nav();if(S.engine)await services();const nd=S.new_dac?.id||"";if(nd&&nd!==dacSeen)toast(`Найден ЦАП ${S.new_dac.name}. Выберите его в разделе «Устройство»`);dacSeen=nd}
     if(S.player){[Q,PL]=await Promise.all([ma("player_queues/get",{queue_id:S.player}),ma("players/get",{player_id:S.player})]);if(Q)Q.at=Q.elapsed_time_last_updated||Date.now()/1000}else Q=PL=null;
     paint();await queue()}catch(e){}finally{ticking=false}}
 setInterval(tick,1500);document.addEventListener("visibilitychange",tick);
@@ -205,7 +219,7 @@ let dacSeen="";const ACT={async dac(){const d=S.new_dac;if(!d)return;if(S.volume
 const refresh=async()=>{n=0;await tick();if(route[0]==="device")render()};
 document.addEventListener("click",async e=>{const b=e.target.closest("button");if(!b)return;const d=b.dataset;
   if("x"in d)return dlg.close();
-  if(d.go)return go(d.go,...(d.arg?[d.arg]:[]));
+  if(d.go)return go(d.go,...(d.arg?[d.arg]:[]),...(d.tab?[d.tab]:[]));
   if(d.act)return ACT[d.act]?.();
   if(d.open){const o=items[d.open];return["album","artist","playlist"].includes(o.media_type)?go("open",d.open):play(o.uri)}
   if(d.play){const o=items[d.play],c=items[d.ctx];return c?play(c.uri,{start_item:c.media_type==="playlist"?o.uri:o.item_id,shuffle:false}):play(o.uri,d.shuffle?{shuffle:true}:{})}
