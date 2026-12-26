@@ -697,33 +697,60 @@ def search_cover(artist, album):
     return None
 
 
+WANT = collections.OrderedDict()      # папки, чью обложку сейчас ждут на экране: их ищем первыми
+WAKE = threading.Event()
+
+
+def want_cover(rel):
+    path = in_music(rel)
+    if path:
+        path = path if os.path.isdir(path) else os.path.dirname(path)
+        for d in sound_dirs(path, 1):
+            if d != os.path.realpath(MUSIC) and not os.path.exists(found_name(d) + ".no"):
+                WANT[d] = True
+                WAKE.set()
+
+
+def found_name(d):
+    return os.path.join(FOUND, hashlib.sha256(d.encode(errors="surrogateescape")).hexdigest())
+
+
+def find_cover(d, root):
+    """Ищет обложку одной папке. True, если пришлось обращаться в интернет. Неудачу повторяем через неделю."""
+    base = found_name(d)
+    if os.path.exists(base + ".jpg") or os.path.exists(base + ".no") and time.time() - os.path.getmtime(base + ".no") < 7 * 86400:
+        return False
+    try:
+        if cover(os.path.relpath(d, root), 512):
+            return False
+        url = next((u for a, b in names(d)[:4] if (u := search_cover(a, b))), None)
+        host = urllib.parse.urlsplit(url or "").hostname or ""
+        if url and url.startswith("https://") and host.endswith((".mzstatic.com", ".dzcdn.net")):
+            data = web(url)
+            if data.startswith((b"\xff\xd8", b"\x89PNG")):
+                with open(base + ".tmp", "wb") as f:
+                    f.write(data)
+                os.replace(base + ".tmp", base + ".jpg")
+                return True
+        open(base + ".no", "w").close()
+    except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as e:
+        print("Обложка:", type(e).__name__, file=sys.stderr)      # нет сети или сервис занят: повторим в следующий круг
+        time.sleep(5)
+    return True
+
+
 def find_covers():
-    """Каждой папке с музыкой без своей картинки ищет обложку один раз, при неудаче повторяет через неделю."""
+    """Обходит все папки с музыкой. Те, что открыты на экране, пропускает вперёд."""
     os.makedirs(FOUND, exist_ok=True)
     root = os.path.realpath(MUSIC)
-    for d in list(sound_dirs(root)):
-        if d == root:
-            continue
-        base = os.path.join(FOUND, hashlib.sha256(d.encode(errors="surrogateescape")).hexdigest())
-        if os.path.exists(base + ".jpg") or os.path.exists(base + ".no") and time.time() - os.path.getmtime(base + ".no") < 7 * 86400:
-            continue
+    todo = collections.deque(d for d in sound_dirs(root) if d != root)
+    while todo or WANT:
         try:
-            if cover(os.path.relpath(d, root), 512):
-                continue
-            url = next((u for a, b in names(d)[:4] if (u := search_cover(a, b))), None)
-            host = urllib.parse.urlsplit(url or "").hostname or ""
-            if url and url.startswith("https://") and host.endswith((".mzstatic.com", ".dzcdn.net")):
-                data = web(url)
-                if data.startswith((b"\xff\xd8", b"\x89PNG")):
-                    with open(base + ".tmp", "wb") as f:
-                        f.write(data)
-                    os.replace(base + ".tmp", base + ".jpg")
-                    continue
-            open(base + ".no", "w").close()
-        except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as e:
-            print("Обложка:", type(e).__name__, file=sys.stderr)      # нет сети или сервис занят: повторим в следующий круг
-            time.sleep(5)
-        time.sleep(3)
+            d = WANT.popitem()[0]
+        except KeyError:
+            d = todo.popleft()
+        if find_cover(d, root):
+            time.sleep(2)
 
 
 NATIVE = {".mp3": "audio/mpeg", ".flac": "audio/flac", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/ogg"}
@@ -772,8 +799,9 @@ def album_path(item):
 def cover_watch():
     """Нет своей обложки: движок ищет её в Cover Art Archive (MusicBrainz), iTunes и других. Сам он делает это раз в сутки."""
     tried = set()
-    time.sleep(90)
+    WAKE.wait(60)
     while True:
+        WAKE.clear()
         try:
             find_covers()
         except OSError:
@@ -796,13 +824,15 @@ def cover_watch():
                             ma("metadata/update_metadata", item=o["uri"])
                         except MAError:
                             pass
+                        if WANT:
+                            find_covers()
                         time.sleep(3)      # не чаще, чтобы не мешать музыке и не перегружать чужие серверы
                     off += len(page)
                     if len(page) < 200:
                         break
         except (MAError, OSError, KeyError, TypeError):
             pass
-        time.sleep(180)
+        WAKE.wait(180)
 
 
 class H(BaseHTTPRequestHandler):
@@ -892,9 +922,10 @@ class H(BaseHTTPRequestHandler):
             return self.stream(*got)
         if u.path == "/cover":      # своя обложка всегда главнее, найденная движком в интернете (f) запасная
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
-            size = q["s"] if q.get("s") in ("160", "512", "1024") else "512"
+            size, p = q["s"] if q.get("s") in ("160", "512", "1024") else "512", ""
             try:
-                p = album_path(q["a"]) if "a" in q else q.get("p", "")
+                p = q.get("p", "")
+                p = album_path(q["a"]) if "a" in q else p
                 data = cover(p, int(size))
                 if not data and (f := found_path(p)):
                     data = thumb(f, int(size))
@@ -902,6 +933,11 @@ class H(BaseHTTPRequestHandler):
                 data = None
             if data:
                 return self.out(200, data, "image/jpeg", Cache_Control="private, max-age=86400")
+            if "f" not in q:
+                try:
+                    want_cover(p)
+                except OSError:
+                    pass
             return self.engine_img(q["f"], size) if re.fullmatch(r"[0-9a-f]{16,128}", q.get("f", "")) else self.out(404, {"error": "Нет обложки"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
