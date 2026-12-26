@@ -697,33 +697,94 @@ def search_cover(artist, album):
     return None
 
 
+WANT = collections.OrderedDict()      # папки, чью обложку сейчас ждут на экране: их ищем первыми
+WAKE = threading.Event()
+
+
+def want_cover(rel):
+    path = in_music(rel)
+    if path:
+        path = path if os.path.isdir(path) else os.path.dirname(path)
+        for d in sound_dirs(path, 1):
+            if d != os.path.realpath(MUSIC) and not os.path.exists(found_name(d) + ".no"):
+                WANT[d] = True
+                WAKE.set()
+
+
+def found_name(d):
+    return os.path.join(FOUND, hashlib.sha256(d.encode(errors="surrogateescape")).hexdigest())
+
+
+def find_cover(d, root):
+    """Ищет обложку одной папке. True, если пришлось обращаться в интернет. Неудачу повторяем через неделю."""
+    base = found_name(d)
+    if os.path.exists(base + ".jpg") or os.path.exists(base + ".no") and time.time() - os.path.getmtime(base + ".no") < 7 * 86400:
+        return False
+    try:
+        if cover(os.path.relpath(d, root), 512):
+            return False
+        url = next((u for a, b in names(d)[:4] if (u := search_cover(a, b))), None)
+        host = urllib.parse.urlsplit(url or "").hostname or ""
+        if url and url.startswith("https://") and host.endswith((".mzstatic.com", ".dzcdn.net")):
+            data = web(url)
+            if data.startswith((b"\xff\xd8", b"\x89PNG")):
+                with open(base + ".tmp", "wb") as f:
+                    f.write(data)
+                os.replace(base + ".tmp", base + ".jpg")
+                return True
+        open(base + ".no", "w").close()
+    except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as e:
+        print("Обложка:", type(e).__name__, file=sys.stderr)      # нет сети или сервис занят: повторим в следующий круг
+        time.sleep(5)
+    return True
+
+
 def find_covers():
-    """Каждой папке с музыкой без своей картинки ищет обложку один раз, при неудаче повторяет через неделю."""
+    """Обходит все папки с музыкой. Те, что открыты на экране, пропускает вперёд."""
     os.makedirs(FOUND, exist_ok=True)
     root = os.path.realpath(MUSIC)
-    for d in list(sound_dirs(root)):
-        if d == root:
-            continue
-        base = os.path.join(FOUND, hashlib.sha256(d.encode(errors="surrogateescape")).hexdigest())
-        if os.path.exists(base + ".jpg") or os.path.exists(base + ".no") and time.time() - os.path.getmtime(base + ".no") < 7 * 86400:
-            continue
+    todo = collections.deque(d for d in sound_dirs(root) if d != root)
+    while todo or WANT:
         try:
-            if cover(os.path.relpath(d, root), 512):
-                continue
-            url = next((u for a, b in names(d)[:4] if (u := search_cover(a, b))), None)
-            host = urllib.parse.urlsplit(url or "").hostname or ""
-            if url and url.startswith("https://") and host.endswith((".mzstatic.com", ".dzcdn.net")):
-                data = web(url)
-                if data.startswith((b"\xff\xd8", b"\x89PNG")):
-                    with open(base + ".tmp", "wb") as f:
-                        f.write(data)
-                    os.replace(base + ".tmp", base + ".jpg")
-                    continue
-            open(base + ".no", "w").close()
-        except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as e:
-            print("Обложка:", type(e).__name__, file=sys.stderr)      # нет сети или сервис занят: повторим в следующий круг
-            time.sleep(5)
-        time.sleep(3)
+            d = WANT.popitem()[0]
+        except KeyError:
+            d = todo.popleft()
+        if find_cover(d, root):
+            time.sleep(2)
+
+
+NATIVE = {".mp3": "audio/mpeg", ".flac": "audio/flac", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/ogg"}
+CONVERT = threading.Lock()
+
+
+def in_music(rel):
+    root = os.path.realpath(MUSIC)
+    path = os.path.realpath(os.path.join(root, rel))
+    return path if path.startswith(root + "/") else None
+
+
+def for_browser(path, convert):
+    """Файл для прослушивания в браузере. DSD, APE и подобное сначала превращаем во FLAC и храним недолго."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in NATIVE and not convert:
+        return path, NATIVE[ext]
+    st = os.stat(path)
+    d = os.path.join(STATE, "stream")
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, hashlib.sha256(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode(errors="surrogateescape")).hexdigest() + ".flac")
+    with CONVERT:
+        if not os.path.exists(out):
+            old = sorted((e for e in os.scandir(d)), key=lambda e: e.stat().st_atime)
+            for e in old[:-15]:
+                os.unlink(e.path)
+            r = subprocess.run(["nice", "-n", "10", "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", "file:" + path, "-map", "0:a:0", "-map_metadata", "-1",
+                                "-af", "aresample=48000", "-sample_fmt", "s32", "-c:a", "flac", "-compression_level", "2", "-f", "flac", out + ".tmp"],
+                               stderr=subprocess.DEVNULL, timeout=300)
+            if r.returncode:
+                raise OSError("не читается")
+            os.replace(out + ".tmp", out)
+    os.utime(out)
+    return out, "audio/flac"
 
 
 def album_path(item):
@@ -738,8 +799,9 @@ def album_path(item):
 def cover_watch():
     """Нет своей обложки: движок ищет её в Cover Art Archive (MusicBrainz), iTunes и других. Сам он делает это раз в сутки."""
     tried = set()
-    time.sleep(90)
+    WAKE.wait(60)
     while True:
+        WAKE.clear()
         try:
             find_covers()
         except OSError:
@@ -762,13 +824,15 @@ def cover_watch():
                             ma("metadata/update_metadata", item=o["uri"])
                         except MAError:
                             pass
+                        if WANT:
+                            find_covers()
                         time.sleep(3)      # не чаще, чтобы не мешать музыке и не перегружать чужие серверы
                     off += len(page)
                     if len(page) < 200:
                         break
         except (MAError, OSError, KeyError, TypeError):
             pass
-        time.sleep(180)
+        WAKE.wait(180)
 
 
 class H(BaseHTTPRequestHandler):
@@ -817,7 +881,7 @@ class H(BaseHTTPRequestHandler):
                 return self.out(302, b"", Location="/", Set_Cookie=self.cookie(new_session(True)))
             return self.out(403, {"error": "Нет доступа"})
         if u.path in ("/", "/index.html"):
-            csp = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+            csp = ("default-src 'self'; media-src 'self' data:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
                    "script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             return self.file("index.html", "text/html; charset=utf-8", Content_Security_Policy=csp)
         if u.path in ("/app.js", "/app.css", "/icon.svg", "/manifest.json"):
@@ -836,11 +900,32 @@ class H(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(u.query).get("s", ["512"])[0]
             size = q if q in ("160", "512", "1024") else "512"
             return self.engine_img(m[1], size)
+        if u.path in ("/stream", "/api/files"):
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, errors="surrogateescape").items()}
+            path = in_music(q.get("p", ""))
+            if not path:
+                return self.out(404, {"error": "Не найдено"})
+            if u.path == "/api/files":
+                root, got = os.path.realpath(MUSIC), []
+                for at, dirs, files in os.walk(path):
+                    dirs.sort()
+                    got += [os.path.relpath(os.path.join(at, f), root) for f in sorted(files) if f.lower().endswith(SOUND) and not f.startswith(".")]
+                    if len(got) >= 2000:
+                        break
+                return self.out(200, got[:2000])
+            if not os.path.isfile(path) or not path.lower().endswith(SOUND):
+                return self.out(404, {"error": "Не найдено"})
+            try:
+                got = for_browser(path, "t" in q)
+            except (OSError, subprocess.SubprocessError):
+                return self.out(415, {"error": "Файл не читается"})
+            return self.stream(*got)
         if u.path == "/cover":      # своя обложка всегда главнее, найденная движком в интернете (f) запасная
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
-            size = q["s"] if q.get("s") in ("160", "512", "1024") else "512"
+            size, p = q["s"] if q.get("s") in ("160", "512", "1024") else "512", ""
             try:
-                p = album_path(q["a"]) if "a" in q else q.get("p", "")
+                p = q.get("p", "")
+                p = album_path(q["a"]) if "a" in q else p
                 data = cover(p, int(size))
                 if not data and (f := found_path(p)):
                     data = thumb(f, int(size))
@@ -848,6 +933,11 @@ class H(BaseHTTPRequestHandler):
                 data = None
             if data:
                 return self.out(200, data, "image/jpeg", Cache_Control="private, max-age=86400")
+            if "f" not in q:
+                try:
+                    want_cover(p)
+                except OSError:
+                    pass
             return self.engine_img(q["f"], size) if re.fullmatch(r"[0-9a-f]{16,128}", q.get("f", "")) else self.out(404, {"error": "Нет обложки"})
         if u.path == "/api/state":
             return self.out(200, self.state(s))
@@ -857,6 +947,34 @@ class H(BaseHTTPRequestHandler):
         self.out(404, {"error": "Не найдено"})
 
     do_HEAD = do_GET
+
+    def stream(self, path, ctype):
+        """Отдаёт файл целиком или частями, как просит браузер при перемотке."""
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            a, b, part = 0, size - 1, re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+            if part and (part[1] or part[2]):
+                a = int(part[1]) if part[1] else max(0, size - int(part[2]))
+                b = min(int(part[2]), size - 1) if part[1] and part[2] else size - 1
+                if a > b:
+                    return self.out(416, b"", Content_Range=f"bytes */{size}")
+            self.send_response(206 if part else 200)
+            for k, v in {"Content-Type": ctype, "Content-Length": b - a + 1, "Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff",
+                         "Cache-Control": "private, max-age=3600", **({"Content-Range": f"bytes {a}-{b}/{size}"} if part else {})}.items():
+                self.send_header(k, str(v))
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            f.seek(a)
+            left = b - a + 1
+            try:
+                while left > 0 and (data := f.read(min(left, 1 << 18))):
+                    self.wfile.write(data)
+                    left -= len(data)
+            except OSError:      # слушатель перемотал или закрыл страницу
+                pass
+            if left:
+                self.close_connection = True
 
     def engine_img(self, image, size):
         try:
